@@ -1,9 +1,9 @@
-# OunceCord
-WIP Discord Client for Switch 2 (KaiHEN)
+# SkyCord
+WIP Discord Client for Switch 1 & 2
 
 > [!WARNING]
 >
-> All 3rd-party clients are technically against Discord's ToS. while this app pretends to be Discord as much as possible. there is still a big risk to using this.
+> All 3rd-party clients are technically against Discord's ToS. while this app pretends to be Discord as much as possible. there is still a risk to using this software.
 
 ## Current Features
 
@@ -37,22 +37,3 @@ Log in with your Discord email (or phone number) and password.
 
 If your account has two-factor authentication, choose an
 authenticator app code, a text message code or a backup code next.
-
-## Third-party code
-
-Sound in videos is decoded by [fdk-aac](https://github.com/mstorsjo/fdk-aac) (v2.0.3, decoder only), in
-`third_party/fdk-aac` under the Fraunhofer FDK AAC Codec Library license (see `third_party/fdk-aac/NOTICE`).
-It is built by the normal `make`.
-
-Emoji names and categories come from GitHub's [gemoji](https://github.com/github/gemoji) (MIT), packed into `data/assets.bin`; emoji images are [Twemoji](https://github.com/jdecked/twemoji) v15.1.0 (graphics CC-BY 4.0), built in from the `third_party/twemoji` submodule.
-
-Voice uses [libdave](https://github.com/discord/libdave) (MIT) for DAVE, with
-[MLS++](https://github.com/cisco/mlspp) (BSD-2-Clause), [nlohmann/json](https://github.com/nlohmann/json) (MIT) and [OpenSSL](https://www.openssl.org/) 3 (Apache 2.0),
-and [Opus](https://opus-codec.org/) (BSD-3-Clause) from devkitPro's portlibs.
-
-Icons are from [Lucide](https://github.com/lucide-icons/lucide) (ISC), in the `third_party/lucide` submodule.
-The font is [Open Sans](https://github.com/googlefonts/opensans) (SIL Open Font License 1.1). Symbols and
-"fancy" letters it lacks come from cut-down copies of [DejaVu Sans](https://dejavu-fonts.github.io/)
-(Bitstream Vera license), [Noto Sans Math](https://github.com/notofonts/math) and
-[Noto Sans Symbols](https://github.com/notofonts/symbols) (both SIL Open Font License 1.1), in `font/fallback`
-with their licenses.
