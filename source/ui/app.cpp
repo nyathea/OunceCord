@@ -721,6 +721,42 @@ void App::composeMessage()
     m_drafts[m_openChannel].text = text;
 }
 
+void App::openLink(const std::string &link)
+{
+    // Only web pages; a bare "example.com" gets https.
+    std::string url = link;
+    if (url.find("://") == std::string::npos)
+        url = "https://" + url;
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+        toast("Can't open this kind of link.", false);
+        return;
+    }
+    logf("app: opening a link in the browser (%zu chars)", url.size());
+    Result rc;
+    if (appletGetAppletType() == AppletType_Application) {
+        // Running as a title: the full browser.
+        WebCommonConfig config;
+        WebCommonReply reply;
+        rc = webPageCreate(&config, url.c_str());
+        if (R_SUCCEEDED(rc)) {
+            webConfigSetWhitelist(&config, "^http");  // links on the page work too
+            webConfigSetBootLoadingIcon(&config, true);
+            rc = webConfigShow(&config, &reply);
+        }
+    } else {
+        // From the album (an applet): only the Wi-Fi sign-in browser runs.
+        WebWifiConfig config;
+        WebWifiReturnValue reply{};
+        webWifiCreate(&config, nullptr, url.c_str(), Uuid{}, 0);
+        rc = webWifiShow(&config, &reply);
+    }
+    m_frameTime = nowMs();  // time in the browser isn't a sleep (frame() checks the gap)
+    if (R_FAILED(rc)) {
+        logf("app: the browser failed (0x%x)", rc);
+        toast("Couldn't open the browser.", false);
+    }
+}
+
 App::Draft *App::currentDraft()
 {
     auto it = m_openChannel ? m_drafts.find(m_openChannel) : m_drafts.end();
@@ -1187,6 +1223,8 @@ std::vector<App::Part> App::messageParts(size_t li) const
     Channel *ch = m_openChannel ? const_cast<discord::Client &>(m_client).findChannel(m_openChannel) : nullptr;
     if (L.can_reply && ch && const_cast<discord::Client &>(m_client).canSend(*ch))
         parts.push_back({PartKind::Reply});
+    for (size_t i = 0; i < L.links.size(); i++)
+        parts.push_back({PartKind::Link, i});
     for (size_t i = 0; i < L.images.size(); i++)
         parts.push_back({PartKind::Image, i});
     if (L.thread_id)
@@ -1248,8 +1286,25 @@ std::vector<App::NavSpot> App::messageSpots(size_t li) const
     Channel *ch = m_openChannel ? const_cast<discord::Client &>(m_client).findChannel(m_openChannel) : nullptr;
     if (L.can_reply && ch && const_cast<discord::Client &>(m_client).canSend(*ch))
         add({PartKind::Reply}, vx + vw - 60, 0);
-    // Then pictures (one per row), the thread box and the reaction rows.
+    // Then links (a row per line of text they're on), pictures (one per
+    // row), the thread box and the reaction rows.
     int row = 1;
+    {
+        std::vector<float> line_ys;
+        std::vector<std::pair<float, float>> at(L.links.size(), {-1.0f, 0.0f});  // y, x
+        for (const auto &run : L.runs)
+            if (run.link >= 0 && (size_t)run.link < at.size() && at[run.link].first < 0)
+                at[run.link] = {run.y, tx + run.x + std::min(run.w, 200.0f) / 2};
+        for (const auto &a : at)
+            if (a.first >= 0 && std::find(line_ys.begin(), line_ys.end(), a.first) == line_ys.end())
+                line_ys.push_back(a.first);
+        std::sort(line_ys.begin(), line_ys.end());
+        for (size_t i = 0; i < at.size(); i++)
+            if (at[i].first >= 0)
+                add({PartKind::Link, i}, at[i].second,
+                    row + (int)(std::find(line_ys.begin(), line_ys.end(), at[i].first) - line_ys.begin()));
+        row += (int)line_ys.size();
+    }
     for (size_t i = 0; i < L.images.size(); i++)
         add({PartKind::Image, i}, tx + L.images[i].w / 2, row++);
     if (L.thread_id)
@@ -1484,6 +1539,10 @@ void App::activatePart()
         }
         break;
     case PartKind::Thread: openThread(L.thread_id, m_openChannel, L.thread_name); break;
+    case PartKind::Link:
+        if (m_selPart.index < L.links.size())
+            openLink(L.links[m_selPart.index]);
+        break;
     case PartKind::Reaction: toggleReaction((size_t)sel, m_selPart.index); break;
     case PartKind::None: break;
     }
@@ -2965,6 +3024,11 @@ void App::tapAt(float x, float y)
                 m_revealed.insert(spoilerKey(m_layout[h.layout], h.spoiler));
                 return;
             }
+        for (const LinkHit &h : m_linkHits)
+            if (h.rect.contains(x, y) && h.layout < m_layout.size() && (size_t)h.link < m_layout[h.layout].links.size()) {
+                openLink(m_layout[h.layout].links[h.link]);
+                return;
+            }
         for (const auto &ah : m_avatarHits)
             if (ah.first.contains(x, y)) {
                 openProfile(ah.second);
@@ -3237,16 +3301,22 @@ u64 App::handlePointer()
     }
 
     // The mouse Joy-Con's stick scrolls, faster the further it's pushed: a
-    // dead zone, then a curve so a light push creeps. When the stick
-    // position isn't reported, the wheel value Nmouse gives is used.
+    // dead zone, then a curve so a light push creeps. Nmouse also turns the
+    // stick into big wheel steps; those are only used if the stick's own
+    // position never comes through, since inside the dead zone (a light
+    // tilt, or letting go of a full push) they'd lurch the list.
     HidAnalogStickState stick = padGetStickPos(&m_pad, m_mouseSide == PadPointerSide_Left ? 0 : 1);
     float push = std::min(1.0f, std::abs(stick.y) / 32767.0f);
+    if (push > 0.05f && !m_mouseStickSeen) {
+        m_mouseStickSeen = true;
+        logf("app: scrolling with the mouse Joy-Con's stick position");
+    }
     if (push > kStickDeadZone) {
         float t = (push - kStickDeadZone) / (1.0f - kStickDeadZone);
         float speed = kStickScrollMin + (kStickScrollMax - kStickScrollMin) * t * t;  // px/s
         wheelScroll(m_mouseX, m_mouseY, (stick.y > 0 ? 1.0f : -1.0f) * speed * m_frameDt);
         m_mouseActiveAt = m_frameTime;
-    } else if (m_pointer.wheel_delta_y != 0) {
+    } else if (m_pointer.wheel_delta_y != 0 && !m_mouseStickSeen) {
         static uint64_t s_lastWheelLog;
         if (m_frameTime - s_lastWheelLog > 1000) {
             logf("app: mouse wheel_delta_y=%d", m_pointer.wheel_delta_y);
@@ -5066,6 +5136,7 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
         std::string text;
         uint16_t style;
         int span, spoiler;
+        int link;
     };
     float y = 0;
     bool first = true;
@@ -5153,8 +5224,15 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
             // swapped for inline placeholders.
             std::vector<Item> items;
             for (const md::Span &sp : line.spans) {
+                int link = -1;
+                if ((sp.style & md::Link) && !sp.url.empty()) {
+                    auto at = std::find(L.links.begin(), L.links.end(), sp.url);
+                    link = (int)(at - L.links.begin());
+                    if (at == L.links.end())
+                        L.links.push_back(sp.url);
+                }
                 if (sp.style & md::Code) {
-                    items.push_back({sp.text, sp.style, -1, sp.spoiler});
+                    items.push_back({sp.text, sp.style, -1, sp.spoiler, link});
                     continue;
                 }
                 discord::MentionText mt = discord::resolveMentions(sp.text, lookup, !system);
@@ -5183,7 +5261,7 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
                             px *= 2;
                         L.emotes.push_back(discord::emotePath(e, px));
                     }
-                    items.push_back({et.text, sp.style, active < 0 ? -1 : base + active, sp.spoiler});
+                    items.push_back({et.text, sp.style, active < 0 ? -1 : base + active, sp.spoiler, link});
                 };
                 while (i < mt.text.size()) {
                     size_t start = i;
@@ -5219,6 +5297,7 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
                     if (L.runs.size() > line_first_run) {
                         MessageLayout::Run &prev = L.runs.back();
                         if (prev.style == it.style && prev.span == it.span && prev.spoiler == it.spoiler &&
+                            prev.link == it.link &&
                             prev.bold == bold && prev.y == y && std::abs(prev.x + prev.w - x) < 0.01f &&
                             prev.size == size) {
                             prev.text.append(text);
@@ -5237,6 +5316,7 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
                     run.style = it.style;
                     run.span = it.span;
                     run.spoiler = it.spoiler;
+                    run.link = it.link;
                     run.bold = bold;
                     run.fg = fg;
                     L.runs.push_back(std::move(run));
@@ -5556,6 +5636,7 @@ void App::drawMessages(Rect area)
     m_messageHits.clear();
     m_avatarHits.clear();
     m_spoilerHits.clear();
+    m_linkHits.clear();
     m_replyButtonLayout = -1;
     m_threadHits.clear();
     if (inForum()) {
@@ -5740,15 +5821,25 @@ void App::drawMessages(Rect area)
                 m_r.fillRoundRect({rx - 3, ry + 1, run.w + 6, run.h - 2}, 4, col::bg_panel);
                 fg = col::text;
             }
+            bool link_under = false;
             if (run.style & md::Link)
                 fg = col::link;
+            if (run.link >= 0) {
+                Rect r{rx - 2, ry, run.w + 4, run.h};
+                float top = std::max(r.y, view.y), bottom = std::min(r.y + r.h, view.y + view.h);
+                m_linkHits.push_back({{r.x, top, r.w, bottom - top}, li, run.link});
+                bool focus = partFocused(li, PartKind::Link, (size_t)run.link);
+                link_under = focus || hovering(r);
+                if (focus)
+                    drawFocusRing({rx - 3, ry + 2, run.w + 6, run.h - 4}, 4);
+            }
             {
                 const int bits = ((run.bold || (run.style & md::Bold)) ? Renderer::kBold : 0) |
                                  ((run.style & md::Italic) ? Renderer::kItalic : 0);
                 Renderer::Style style(m_r, bits);
                 m_r.drawText(rx, ry + (run.h - m_r.lineHeight(run.size)) / 2, run.text, run.size, fg);
             }
-            if (run.style & md::Underline)
+            if ((run.style & md::Underline) || link_under)
                 m_r.fillRect({rx, ry + m_r.ascent(run.size) + 2, run.w, 1.5f}, fg);
             if (run.style & md::Strike)
                 m_r.fillRect({rx, ry + run.h * 0.5f, run.w, 1.5f}, fg);
@@ -6512,6 +6603,7 @@ void App::drawHints(Rect area)
                         ? "Play video" : "View image";
                 break;
             case PartKind::Thread: a = "Open thread"; break;
+            case PartKind::Link: a = "Open link"; break;
             case PartKind::Reaction: a = "React"; break;
             case PartKind::None: break;
             }

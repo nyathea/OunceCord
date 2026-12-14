@@ -106,6 +106,7 @@ private:
             uint16_t style = 0;  // discord::md::Style, plus kCodeBlockRun
             int span = -1;       // mention: index into span_styles
             int spoiler = -1;
+            int link = -1;       // index into links
             bool bold = false;   // headings
             Color fg;
         };
@@ -121,6 +122,7 @@ private:
         std::vector<EmoteAt> emote_at;
         std::vector<Rect> code_boxes, quote_bars;
         std::vector<SpanStyle> span_styles;
+        std::vector<std::string> links;  // URLs in the text, in order
         float text_h = 0;
         int spoilers = 0;
         bool mentions_me = false;  // drawn with a highlighted background
@@ -147,12 +149,21 @@ private:
         size_t layout = 0;
         int spoiler = 0;
     };
+    struct LinkHit {
+        Rect rect;
+        size_t layout = 0;
+        int link = 0;
+    };
+    std::vector<LinkHit> m_linkHits;  // links drawn this frame
+    // Opens a web link in the system browser (the full one when running as
+    // a title, else the Wi-Fi sign-in browser).
+    void openLink(const std::string &url);
     // Lays out a message's text (markdown) into L.runs etc.
     void layoutText(MessageLayout &L, const Message &m, const std::string &content, bool system, float width);
     std::string spoilerKey(const MessageLayout &L, int spoiler) const;
     bool revealSpoilers(size_t layout);  // false if none were hidden
     // A focusable part of the highlighted message, picked with left/right.
-    enum class PartKind { None, Avatar, Reply, Image, Thread, Reaction };
+    enum class PartKind { None, Avatar, Reply, Link, Image, Thread, Reaction };
     struct Part {
         PartKind kind = PartKind::None;
         size_t index = 0;  // image or chip
@@ -456,6 +467,7 @@ private:
 #endif
     bool m_mouseMode = false;       // engaged: cursor shown, pointer drives the UI
     int m_mouseSide = 0;            // PadPointerSide of the mouse Joy-Con
+    bool m_mouseStickSeen = false;  // its stick position comes through (else the wheel value scrolls)
     float m_mouseX = 640, m_mouseY = 360;
     float m_mouseTravel = 0;        // movement while not engaged
     uint64_t m_mouseMovedAt = 0;    // last movement while not engaged
