@@ -9,10 +9,13 @@
 #include "util/datefmt.h"
 
 enum class Theme { Dark, Light, Amoled };
+// Which Joy-Con 2 may work as the mouse.
+enum class MouseHand { Right, Left, Either };
 
 struct Settings {
     Theme theme = Theme::Dark;
     bool mouse = true;     // the Joy-Con 2 mouse mode
+    MouseHand mouse_hand = MouseHand::Right;
     bool touch = true;     // the touch screen
     bool qr_login = false; // experimental: log in by scanning a QR code
     bool videos = false;   // experimental: play videos in chat, send album clips
@@ -27,6 +30,7 @@ struct Settings {
 
     static const char *themeName(Theme t);  // "Dark", "Light", "AMOLED"
     static const char *dateFormatName(DateFormat f);  // "YYYY-MM-DD"...
+    static const char *mouseHandName(MouseHand h);    // "Right", "Left", "Either"
 
     std::string toJson() const;
     // Unknown or missing fields keep their defaults.

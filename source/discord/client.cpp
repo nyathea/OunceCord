@@ -1336,6 +1336,16 @@ void Client::setPresence(const std::string &status, bool sync)
     logf("client: status %s", status.c_str());
 }
 
+void Client::sendTyping(Snowflake channel_id)
+{
+    uint64_t now = nowMs();
+    uint64_t &last = m_lastTyping[channel_id];
+    if (last && now - last < 8000)
+        return;
+    last = now;
+    m_rest.request("POST", "/channels/" + std::to_string(channel_id) + "/typing", "", [](const HttpResponse &) {});
+}
+
 void Client::setVoiceMuted(bool muted)
 {
     m_call.muted = muted;

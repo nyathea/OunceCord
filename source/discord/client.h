@@ -141,6 +141,8 @@ public:
     void joinVoice(Snowflake channel_id);
     void leaveVoice();
     void setVoiceMuted(bool muted);
+    // Shows "is typing..." to others; sent at most every 8 seconds a channel.
+    void sendTyping(Snowflake channel_id);
     // Our status: "online", "idle", "dnd" or "invisible". Sent now when
     // connected and on every connect after; sync also saves it to the
     // account, so Discord's other apps show it too. Empty: the account's.
@@ -212,6 +214,7 @@ private:
     void setPresenceFrom(const json::Value &p, Snowflake user_id = 0);
     void readPresences(const json::Value &list);
     std::map<Snowflake, uint64_t> m_lastSent;  // channel -> time, for slowmode
+    std::map<Snowflake, uint64_t> m_lastTyping;  // channel -> when we last said we're typing
     uint32_t m_structureVersion = 0;
     uint32_t m_messagesVersion = 0;
     uint32_t m_voiceVersion = 0;

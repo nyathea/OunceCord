@@ -13,6 +13,15 @@ const char *Settings::themeName(Theme t)
     }
 }
 
+const char *Settings::mouseHandName(MouseHand h)
+{
+    switch (h) {
+    case MouseHand::Left: return "Left";
+    case MouseHand::Either: return "Either";
+    default: return "Right";
+    }
+}
+
 const char *Settings::dateFormatName(DateFormat f)
 {
     switch (f) {
@@ -27,6 +36,9 @@ std::string Settings::toJson() const
     json::Value v = json::Value::object();
     v.set("theme", json::Value::string(theme == Theme::Light ? "light" : theme == Theme::Amoled ? "amoled" : "dark"));
     v.set("mouse", json::Value::boolean(mouse));
+    v.set("mouse_hand", json::Value::string(mouse_hand == MouseHand::Left     ? "left"
+                                            : mouse_hand == MouseHand::Either ? "either"
+                                                                              : "right"));
     v.set("touch", json::Value::boolean(touch));
     v.set("qr_login", json::Value::boolean(qr_login));
     v.set("videos", json::Value::boolean(videos));
@@ -53,6 +65,11 @@ Settings Settings::fromJson(const std::string &text)
         s.theme = Theme::Amoled;
     if (v["mouse"].isBool())
         s.mouse = v["mouse"].asBool();
+    std::string hand = v["mouse_hand"].str();
+    if (hand == "left")
+        s.mouse_hand = MouseHand::Left;
+    else if (hand == "either")
+        s.mouse_hand = MouseHand::Either;
     if (v["touch"].isBool())
         s.touch = v["touch"].asBool();
     if (v["qr_login"].isBool())

@@ -15,6 +15,7 @@
 #include "discord/syntax.h"
 #include "discord/rest.h"
 #include "util/assets.h"
+#include "util/keymap.h"
 #include "util/sysinfo.h"
 #include "util/util.h"
 
@@ -140,6 +141,21 @@ constexpr float kJumboTextSize = 48 / Renderer::kInlineSize;
 constexpr float kMouseEngageTravel = 24;
 constexpr uint64_t kMouseIdleMs = 5000;
 constexpr float kMouseWheelStep = 6;
+// USB keyboard: a held key repeats after this, then this often.
+constexpr uint64_t kKeyRepeatDelayMs = 420;
+constexpr uint64_t kKeyRepeatMs = 33;
+// Scrolling with the mouse Joy-Con's stick.
+constexpr float kStickDeadZone = 0.15f;
+constexpr float kStickScrollMin = 60;     // px/s just past the dead zone
+constexpr float kStickScrollMax = 2400;   // px/s pushed all the way
+#if defined(__SWITCH2__)
+// The mouse Joy-Con's shoulders and stick, which aren't pad input in mouse mode.
+constexpr u64 kLeftMouseButtons = HidNpadButton_L | HidNpadButton_ZL | HidNpadButton_StickL | HidNpadButton_StickLLeft |
+                                  HidNpadButton_StickLRight | HidNpadButton_StickLUp | HidNpadButton_StickLDown;
+constexpr u64 kRightMouseButtons = HidNpadButton_R | HidNpadButton_ZR | HidNpadButton_StickR |
+                                   HidNpadButton_StickRLeft | HidNpadButton_StickRRight | HidNpadButton_StickRUp |
+                                   HidNpadButton_StickRDown;
+#endif
 
 constexpr u64 kRepeatKeys = HidNpadButton_AnyUp | HidNpadButton_AnyDown;
 
@@ -198,6 +214,7 @@ bool App::init()
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&m_pad);
     hidInitializeTouchScreen();
+    hidInitializeKeyboard();  // a USB keyboard types into the message box
 #if defined(__SWITCH2__)
     // The pointer area matches the UI's logical space.
     Result prc = padPointerInitialize(&m_pointer, (s32)Renderer::kWidth, (s32)Renderer::kHeight);
@@ -694,8 +711,8 @@ void App::composeMessage()
         return;
     discord::Client &c = m_client;
     Channel *ch = c.findChannel(m_openChannel);
-    if (!ch || !c.canSend(*ch) || c.sendCooldownMs(*ch) > 0)
-        return;
+    if (!ch || !c.canSend(*ch))
+        return;  // during slowmode you can still write; sending waits
     std::string text = m_drafts[m_openChannel].text;
     const Draft &dr = m_drafts[m_openChannel];
     std::string header = dr.reply_to ? "Reply to @" + dr.reply_name : "Message " + ch->label();
@@ -718,13 +735,13 @@ bool App::draftHasContent(const Draft *d) const
 Rect App::attachButtonRect() const
 {
     Rect in = inputBoxRect();
-    return {in.x + 4, in.y + 4, 32, in.h - 8};
+    return {in.x + 4, in.y + in.h - 36, 32, 32};
 }
 
 Rect App::removeImageRect() const
 {
     Rect in = inputBoxRect();
-    return {in.x + 42 + 53 + 1, in.y + 9, 22, 22};
+    return {in.x + 42 + 53 + 1, in.y + in.h - 31, 22, 22};
 }
 
 std::vector<App::ComposeAction> App::composeActions()
@@ -805,7 +822,8 @@ Rect App::cancelReplyRect() const
 
 void App::startReply(size_t layout)
 {
-    if (layout >= m_layout.size() || !m_layout[layout].can_reply || !canSendNow())
+    Channel *ch = m_openChannel ? m_client.findChannel(m_openChannel) : nullptr;
+    if (layout >= m_layout.size() || !m_layout[layout].can_reply || !ch || !m_client.canSend(*ch))
         return;
     Draft &d = m_drafts[m_openChannel];
     d.reply_to = m_layout[layout].id;
@@ -2166,6 +2184,14 @@ bool App::canSendNow()
 
 void App::sendDraft()
 {
+    if (Channel *ch = m_openChannel ? m_client.findChannel(m_openChannel) : nullptr) {
+        if (uint64_t wait = m_client.canSend(*ch) ? m_client.sendCooldownMs(*ch) : 0) {
+            // Slowmode: the draft stays, ready to send when it ends.
+            m_composeError = "Slowmode: you can send in " + std::to_string(wait / 1000 + 1) + "s";
+            m_composeErrorUntil = m_frameTime + 2500;
+            return;
+        }
+    }
     if (!canSendNow())
         return;
     auto it = m_drafts.find(m_openChannel);
@@ -2205,13 +2231,13 @@ void App::sendDraft()
 Rect App::inputBoxRect() const
 {
     float x = kGuildBarW + kChannelW, w = Renderer::kWidth - x;
-    return {x + 16, Renderer::kHeight - kHintsH - kInputH + 4, w - 32, kInputBoxH};
+    return {x + 16, Renderer::kHeight - kHintsH - kInputH + 4 - m_inputExtraH, w - 32, kInputBoxH + m_inputExtraH};
 }
 
 Rect App::sendButtonRect() const
 {
     Rect in = inputBoxRect();
-    return {in.x + in.w - 38, in.y + 4, 32, in.h - 8};
+    return {in.x + in.w - 38, in.y + in.h - 36, 32, 32};  // on the bottom line as the box grows
 }
 
 int App::selectedIndex() const
@@ -2811,7 +2837,7 @@ int App::hitChannelRow(float x, float y) const
 Rect App::jumpPillRect() const
 {
     float x = kGuildBarW + kChannelW, w = Renderer::kWidth - x;
-    float bottom = Renderer::kHeight - kHintsH - kInputH - (replying() ? kReplyBarH : 0);
+    float bottom = Renderer::kHeight - kHintsH - kInputH - m_inputExtraH - (replying() ? kReplyBarH : 0);
     return {x + w / 2 - 80, bottom - 36, 160, 28};
 }
 
@@ -3158,6 +3184,23 @@ u64 App::handlePointer()
         m_mouseMode = false;
         return 0;
     }
+    // libounce follows whichever Joy-Con moved last, so a thumb brushing the
+    // other one's sensor would take the cursor. Only the chosen one counts:
+    // its frames are dropped, and the pointer comes back when ours moves.
+    const MouseHand hand = m_settings.mouse_hand;
+    if ((hand == MouseHand::Right && m_pointer.side != PadPointerSide_Right) ||
+        (hand == MouseHand::Left && m_pointer.side != PadPointerSide_Left)) {
+        if (!m_mouseMode) {
+            m_mouseTravel = 0;
+            return 0;
+        }
+        if (m_frameTime - m_mouseActiveAt > kMouseIdleMs) {
+            m_mouseMode = false;
+            logf("app: mouse mode off (idle)");
+            return 0;
+        }
+        return m_mouseSide == PadPointerSide_Left ? kLeftMouseButtons : kRightMouseButtons;
+    }
     float moved = (float)(std::abs(m_pointer.delta_x) + std::abs(m_pointer.delta_y));
 
     if (!m_mouseMode) {
@@ -3193,10 +3236,17 @@ u64 App::handlePointer()
         return 0;
     }
 
-    // The stick of the mouse Joy-Con is its scroll wheel (positive = up).
-    // Its units are not documented; the raw values are logged (at most once
-    // a second) so kMouseWheelStep can be tuned.
-    if (m_pointer.wheel_delta_y != 0) {
+    // The mouse Joy-Con's stick scrolls, faster the further it's pushed: a
+    // dead zone, then a curve so a light push creeps. When the stick
+    // position isn't reported, the wheel value Nmouse gives is used.
+    HidAnalogStickState stick = padGetStickPos(&m_pad, m_mouseSide == PadPointerSide_Left ? 0 : 1);
+    float push = std::min(1.0f, std::abs(stick.y) / 32767.0f);
+    if (push > kStickDeadZone) {
+        float t = (push - kStickDeadZone) / (1.0f - kStickDeadZone);
+        float speed = kStickScrollMin + (kStickScrollMax - kStickScrollMin) * t * t;  // px/s
+        wheelScroll(m_mouseX, m_mouseY, (stick.y > 0 ? 1.0f : -1.0f) * speed * m_frameDt);
+        m_mouseActiveAt = m_frameTime;
+    } else if (m_pointer.wheel_delta_y != 0) {
         static uint64_t s_lastWheelLog;
         if (m_frameTime - s_lastWheelLog > 1000) {
             logf("app: mouse wheel_delta_y=%d", m_pointer.wheel_delta_y);
@@ -3235,11 +3285,7 @@ u64 App::handlePointer()
 
     // Ignore the mouse Joy-Con's own shoulders and stick as pad input; the
     // other Joy-Con keeps working normally.
-    if (m_mouseSide == PadPointerSide_Left)
-        return HidNpadButton_L | HidNpadButton_ZL | HidNpadButton_StickL | HidNpadButton_StickLLeft |
-               HidNpadButton_StickLRight | HidNpadButton_StickLUp | HidNpadButton_StickLDown;
-    return HidNpadButton_R | HidNpadButton_ZR | HidNpadButton_StickR | HidNpadButton_StickRLeft |
-           HidNpadButton_StickRRight | HidNpadButton_StickRUp | HidNpadButton_StickRDown;
+    return m_mouseSide == PadPointerSide_Left ? kLeftMouseButtons : kRightMouseButtons;
 #else
     return 0;
 #endif
@@ -3258,6 +3304,223 @@ void App::drawCursor()
     m_r.fillTriangle(x, y, x, y + 16.5f, x + 11.5f, y + 12.0f, fill);
     m_r.fillTriangle(x + 4.5f, y + 12.5f, x + 8.0f, y + 20.0f, x + 9.8f, y + 19.0f, fill);
     m_r.fillTriangle(x + 4.5f, y + 12.5f, x + 9.8f, y + 19.0f, x + 6.8f, y + 11.5f, fill);
+}
+
+// --- USB keyboard --------------------------------------------------------------
+
+bool App::keyboardCanType() const
+{
+    if (m_screen != Screen::Main || !m_openChannel || inForum() || m_videoOpen || m_viewerOpen || m_pickerOpen ||
+        m_emojiOpen || m_profileOpen || m_composeMenuOpen || m_settingsOpen || m_statusMenuOpen)
+        return false;
+    Channel *ch = const_cast<discord::Client &>(m_client).findChannel(m_openChannel);
+    return ch && const_cast<discord::Client &>(m_client).canSend(*ch);
+}
+
+void App::stopKeyboardTyping()
+{
+    m_kbdTyping = false;
+    m_inputExtraH = 0;
+}
+
+void App::handleKeyboard()
+{
+    // Typing stops when something else takes over: another channel, an
+    // overlay, or the controller moving off the text box.
+    if (m_kbdTyping && (!keyboardCanType() || m_openChannel != m_kbdChannel || m_pane != Pane::Messages ||
+                        !m_composeFocus || m_composeSel != ComposeItem::Text))
+        stopKeyboardTyping();
+
+    HidKeyboardState st{};
+    if (!hidGetKeyboardStates(&st, 1))
+        return;
+    uint64_t now = m_frameTime;
+    int pressed[16];
+    int count = 0;
+    for (int k = 4; k < 232; k++) {
+        bool down = hidKeyboardStateGetKey(&st, (HidKeyboardKey)k);
+        bool was = (m_kbdKeys[k / 64] >> (k % 64)) & 1;
+        if (down && !was && count < 16 && !(k >= 224 && k <= 231))
+            pressed[count++] = k;
+    }
+    bool repeat_held = m_kbdRepeatKey && hidKeyboardStateGetKey(&st, (HidKeyboardKey)m_kbdRepeatKey);
+    for (int i = 0; i < 4; i++)
+        m_kbdKeys[i] = st.keys[i];
+    if (count && !m_kbdLogged) {
+        m_kbdLogged = true;
+        logf("app: USB keyboard input (key %d)", pressed[0]);
+    }
+    // A held key repeats, like on a computer: the newest key pressed, after
+    // a pause, then quickly. (Its "held" state is checked before this frame's
+    // presses, which start a new repeat of their own.)
+    if (count) {
+        for (int i = 0; i < count; i++)
+            keyboardKey(pressed[i], st.modifiers);
+        m_kbdRepeatKey = pressed[count - 1];
+        m_kbdRepeatAt = now + kKeyRepeatDelayMs;
+    } else if (repeat_held) {
+        // Catch up if a frame ran long, but never more than a few at once.
+        for (int n = 0; now >= m_kbdRepeatAt && n < 4; n++) {
+            keyboardKey(m_kbdRepeatKey, st.modifiers);
+            m_kbdRepeatAt += kKeyRepeatMs;
+        }
+        if (now >= m_kbdRepeatAt)
+            m_kbdRepeatAt = now + kKeyRepeatMs;
+    } else {
+        m_kbdRepeatKey = 0;
+    }
+}
+
+void App::keyboardKey(int key, uint64_t mods)
+{
+    const bool shift = mods & HidKeyboardModifier_Shift, ctrl = mods & HidKeyboardModifier_Control;
+    const bool caps = mods & HidKeyboardModifier_CapsLock;
+    char c = ctrl ? 0 : keymap::usChar(key, shift, caps);
+    if (!m_kbdTyping) {
+        // The first key that types something starts typing in the box.
+        if (!c || !keyboardCanType())
+            return;
+        m_kbdTyping = true;
+        m_kbdChannel = m_openChannel;
+        m_pane = Pane::Messages;
+        m_composeFocus = true;
+        m_composeSel = ComposeItem::Text;
+        m_caret = m_drafts[m_openChannel].text.size();
+    }
+    std::string &text = m_drafts[m_openChannel].text;
+    m_caret = std::min(m_caret, text.size());
+    m_caretMovedAt = m_frameTime;
+    auto prev = [&](size_t i) {
+        if (i == 0)
+            return i;
+        i--;
+        while (i > 0 && ((unsigned char)text[i] & 0xC0) == 0x80)
+            i--;
+        return i;
+    };
+    auto next = [&](size_t i) {
+        if (i >= text.size())
+            return text.size();
+        i++;
+        while (i < text.size() && ((unsigned char)text[i] & 0xC0) == 0x80)
+            i++;
+        return i;
+    };
+    // Word jumps (Ctrl): over spaces, then over the word.
+    auto wordLeft = [&](size_t i) {
+        while (i > 0 && (text[i - 1] == ' ' || text[i - 1] == '\n'))
+            i--;
+        while (i > 0 && text[i - 1] != ' ' && text[i - 1] != '\n')
+            i = prev(i);
+        return i;
+    };
+    auto wordRight = [&](size_t i) {
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\n'))
+            i++;
+        while (i < text.size() && text[i] != ' ' && text[i] != '\n')
+            i = next(i);
+        return i;
+    };
+    auto measure = [&](size_t a, size_t b) {
+        return m_r.measureText(discord::emotesAsText(text.substr(a, b - a)), 16);
+    };
+    bool typed = false;
+    const float keep_x = m_caretX;
+    m_caretX = -1;  // only Up/Down keep it
+    switch (key) {
+    case HidKeyboardKey_UpArrow:
+    case HidKeyboardKey_DownArrow: {
+        // To the line above or below, as near the same x as it has; past
+        // the first or last line, to the start or end.
+        if (m_kbdLines.empty())
+            break;
+        size_t li = 0;
+        for (size_t i = 0; i < m_kbdLines.size(); i++)
+            if (m_caret >= m_kbdLines[i].first && m_caret <= m_kbdLines[i].second)
+                li = i;
+        size_t ls = std::min(m_kbdLines[li].first, m_caret);
+        float x = keep_x >= 0 ? keep_x : measure(ls, m_caret);
+        bool up = key == HidKeyboardKey_UpArrow;
+        if (up && li == 0) {
+            m_caret = 0;
+        } else if (!up && li + 1 >= m_kbdLines.size()) {
+            m_caret = text.size();
+        } else {
+            auto [s, e] = m_kbdLines[up ? li - 1 : li + 1];
+            s = std::min(s, text.size());
+            e = std::min(e, text.size());
+            // A wrapped line's trailing space belongs to it, but the caret
+            // shouldn't land after it (that's the next line's start).
+            size_t last = e;
+            if (last > s && last < text.size() && text[last - 1] == ' ' && text[last] != '\n')
+                last--;
+            size_t best = s;
+            float best_d = x;
+            for (size_t i = s; i <= last;) {
+                float d = std::fabs(measure(s, i) - x);
+                if (d < best_d) {
+                    best_d = d;
+                    best = i;
+                }
+                if (i == last)
+                    break;
+                i = next(i);
+            }
+            m_caret = best;
+        }
+        m_caretX = x;
+        break;
+    }
+    case HidKeyboardKey_Return:
+    case HidKeyboardKey_NumPadEnter:
+        if (shift) {
+            text.insert(m_caret, 1, '\n');
+            m_caret++;
+            typed = true;
+        } else {
+            sendDraft();
+            if (m_drafts.find(m_openChannel) == m_drafts.end())
+                m_caret = 0;  // sent
+            return;
+        }
+        break;
+    case HidKeyboardKey_Escape:
+        stopKeyboardTyping();
+        m_composeFocus = false;
+        return;
+    case HidKeyboardKey_Backspace: {
+        size_t from = ctrl ? wordLeft(m_caret) : prev(m_caret);
+        text.erase(from, m_caret - from);
+        m_caret = from;
+        break;
+    }
+    case HidKeyboardKey_Delete: {
+        size_t to = ctrl ? wordRight(m_caret) : next(m_caret);
+        text.erase(m_caret, to - m_caret);
+        break;
+    }
+    case HidKeyboardKey_LeftArrow: m_caret = ctrl ? wordLeft(m_caret) : prev(m_caret); break;
+    case HidKeyboardKey_RightArrow: m_caret = ctrl ? wordRight(m_caret) : next(m_caret); break;
+    case HidKeyboardKey_Home: {
+        size_t nl = m_caret ? text.rfind('\n', m_caret - 1) : std::string::npos;
+        m_caret = ctrl || nl == std::string::npos ? 0 : nl + 1;
+        break;
+    }
+    case HidKeyboardKey_End: {
+        size_t nl = text.find('\n', m_caret);
+        m_caret = ctrl || nl == std::string::npos ? text.size() : nl;
+        break;
+    }
+    default:
+        if (c && text.size() < 4000) {
+            text.insert(m_caret, 1, c);
+            m_caret++;
+            typed = true;
+        }
+        break;
+    }
+    if (typed)
+        m_client.sendTyping(m_openChannel);
 }
 
 void App::handleInput()
@@ -3286,6 +3549,7 @@ void App::handleInput()
         handleLoginInput(down);
         return;
     }
+    handleKeyboard();
     if (m_videoOpen) {
         handleVideoInput(down);
         return;
@@ -4317,6 +4581,7 @@ std::vector<App::SettingItem> App::settingItems() const
         break;
     case SettingPage::Input:
         row(SettingRow::Mouse, 60);
+        row(SettingRow::MouseHand, 60);
         row(SettingRow::Touch);
         break;
     case SettingPage::Experimental:
@@ -4416,6 +4681,11 @@ void App::changeSetting(SettingRow row, int dir)
         break;
     }
     case SettingRow::Mouse: m_settings.mouse = !m_settings.mouse; break;
+    case SettingRow::MouseHand: {
+        int h = (int)m_settings.mouse_hand + (dir ? dir : 1);
+        m_settings.mouse_hand = (MouseHand)((h % 3 + 3) % 3);
+        break;
+    }
     case SettingRow::Touch: m_settings.touch = !m_settings.touch; break;
     case SettingRow::QrLogin: m_settings.qr_login = !m_settings.qr_login; break;
     case SettingRow::Videos: m_settings.videos = !m_settings.videos; break;
@@ -4624,6 +4894,12 @@ void App::drawSettings()
             label = "Mouse mode";
             desc = "Slide a Joy-Con 2 on a surface to use it as a mouse.";
             on = m_settings.mouse;
+            break;
+        case SettingRow::MouseHand:
+            label = "Mouse Joy-Con", kind = Picker;
+            value = Settings::mouseHandName(m_settings.mouse_hand);
+            desc = m_settings.mouse_hand == MouseHand::Either ? "Either Joy-Con 2 moves the cursor."
+                                                              : "Only this Joy-Con 2 moves the cursor.";
             break;
         case SettingRow::Touch: label = "Touch screen"; on = m_settings.touch; break;
         case SettingRow::QrLogin:
@@ -5342,7 +5618,7 @@ void App::drawMessages(Rect area)
                      kSmallSize, col::muted);
     }
 
-    Rect view{area.x, area.y + kHeaderH, area.w, area.h - kHeaderH - kInputH};
+    Rect view{area.x, area.y + kHeaderH, area.w, area.h - kHeaderH - kInputH - m_inputExtraH};
     const bool reply_bar = replying();
     if (reply_bar)
         view.h -= kReplyBarH;
@@ -5649,7 +5925,7 @@ void App::drawMessages(Rect area)
             drawFocusCircle(cx, cy, 14);
         text_x = a.x + a.w + 8;
         if (dr && dr->has_image) {
-            Rect t{input.x + 42, input.y + 5, 53, 30};
+            Rect t{input.x + 42, input.y + input.h - 35, 53, 30};
             if (GLuint tex = m_images.get(dr->image.key))
                 m_r.drawImage(tex, t, Shape::Rounded);
             else
@@ -5667,7 +5943,71 @@ void App::drawMessages(Rect area)
         }
     }
     const float text_w = input.x + input.w - 16 - (can_send ? 76 : 0) - text_x;
-    if (has_text) {
+    const bool kbd = m_kbdTyping && m_kbdChannel == m_openChannel && dr;
+    float extra_h = 0;
+    if (kbd) {
+        // Typing on a keyboard: the draft as it is, wrapped, with a caret.
+        // The box grows to five lines, then follows the caret.
+        const std::string &text = dr->text;
+        m_caret = std::min(m_caret, text.size());
+        struct Line { size_t start, end; };
+        std::vector<Line> lines;
+        auto width = [&](size_t a, size_t b) {
+            return m_r.measureText(discord::emotesAsText(text.substr(a, b - a)), 16);
+        };
+        for (size_t p = 0; p <= text.size();) {
+            size_t nl = text.find('\n', p);
+            size_t pend = nl == std::string::npos ? text.size() : nl;
+            size_t start = p;
+            while (true) {
+                if (width(start, pend) <= text_w) {
+                    lines.push_back({start, pend});
+                    break;
+                }
+                // The longest piece that fits, broken after a space if there is one.
+                size_t fit = start, space = std::string::npos;
+                for (size_t i = start; i < pend;) {
+                    size_t n = i + 1;
+                    while (n < pend && ((unsigned char)text[n] & 0xC0) == 0x80)
+                        n++;
+                    if (width(start, n) > text_w)
+                        break;
+                    if (text[i] == ' ')
+                        space = n;
+                    fit = i = n;
+                }
+                if (fit == start)  // not even one character: take it anyway
+                    for (fit = start + 1; fit < pend && ((unsigned char)text[fit] & 0xC0) == 0x80;)
+                        fit++;
+                size_t brk = space != std::string::npos && space > start ? space : fit;
+                lines.push_back({start, brk});
+                start = brk;
+            }
+            if (nl == std::string::npos)
+                break;
+            p = nl + 1;
+        }
+        m_kbdLines.clear();
+        for (const Line &L : lines)
+            m_kbdLines.push_back({L.start, L.end});
+        size_t caret_line = 0;
+        for (size_t i = 0; i < lines.size(); i++)
+            if (m_caret >= lines[i].start && m_caret <= lines[i].end)
+                caret_line = i;  // the later line wins at a wrap
+        const float lh = m_r.lineHeight(16);
+        const int visible = std::min<int>((int)lines.size(), 5);
+        extra_h = (visible - 1) * lh;
+        size_t first = caret_line + 1 > (size_t)visible ? caret_line + 1 - visible : 0;
+        float ty = input.y + 10;
+        for (size_t i = first; i < lines.size() && i < first + visible; i++, ty += lh) {
+            const Line &L = lines[i];
+            m_r.drawText(text_x, ty, discord::emotesAsText(text.substr(L.start, L.end - L.start)), 16, col::text);
+            if (i == caret_line && ((m_frameTime - m_caretMovedAt) % 1060) < 530) {
+                float cx = text_x + width(L.start, m_caret);
+                m_r.fillRect({cx, ty + 1, 2, 19}, col::bright);
+            }
+        }
+    } else if (has_text) {
         // Show the end of a long draft, where the user was typing.
         std::string shown = draft;
         if (m_r.measureText(shown, 16) > text_w) {
@@ -5680,7 +6020,7 @@ void App::drawMessages(Rect area)
             }
             shown = "..." + shown.substr(cut);
         }
-        m_r.drawText(text_x, input.y + 10, shown, 16, can_send ? col::text : col::faint);
+        m_r.drawText(text_x, input.y + input.h - 30, shown, 16, can_send ? col::text : col::faint);
     } else {
         std::string placeholder = !can_send          ? "You can't send messages here."
                                   : has_draft      ? (m_mouseMode ? "Add a message" : "(X) Add a message")
@@ -5688,8 +6028,9 @@ void App::drawMessages(Rect area)
                                                    : "(X) Message " + title;
         if (can_send && ch->rate_limit_per_user > 0)
             placeholder += "  (slowmode " + std::to_string(ch->rate_limit_per_user) + "s)";
-        m_r.drawText(text_x, input.y + 10, m_r.ellipsize(placeholder, 16, text_w), 16, col::faint);
+        m_r.drawText(text_x, input.y + input.h - 30, m_r.ellipsize(placeholder, 16, text_w), 16, col::faint);
     }
+    m_inputExtraH = extra_h;  // the box's size next frame
     if (can_send) {
         Rect e = emojiButtonRect();
         bool e_on = hovering(e) || composeFocused(ComposeItem::Emoji) || m_emojiOpen;

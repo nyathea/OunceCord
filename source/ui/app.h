@@ -472,7 +472,7 @@ private:
     enum class SettingPage { Main, Appearance, Time, Input, Experimental, About };
     enum class SettingRow {
         PageAppearance, PageTime, PageInput, PageExperimental, PageAbout, LogOut,
-        Theme, Clock, Date, Mouse, Touch, QrLogin, Videos,
+        Theme, Clock, Date, Mouse, MouseHand, Touch, QrLogin, Videos,
         Info,  // a line of the About page
     };
     struct SettingItem {
@@ -514,6 +514,25 @@ private:
     // Opens the keyboard on the channel's draft; it doesn't send.
     void composeMessage();
     void sendDraft();
+    // A USB keyboard types straight into the message box: the first key
+    // that types starts it, Enter sends, Esc leaves.
+    bool m_kbdTyping = false;
+    Snowflake m_kbdChannel = 0;
+    size_t m_caret = 0;             // byte offset in the draft's text
+    uint64_t m_caretMovedAt = 0;    // the caret shows solid while typing
+    uint64_t m_kbdKeys[4] = {};     // keys down last frame
+    int m_kbdRepeatKey = 0;
+    uint64_t m_kbdRepeatAt = 0;
+    float m_inputExtraH = 0;        // the box grows for more lines
+    // The draft's wrapped lines as last drawn (byte ranges), for Up/Down,
+    // and the x Up/Down keep to across short lines (-1: none yet).
+    std::vector<std::pair<size_t, size_t>> m_kbdLines;
+    float m_caretX = -1;
+    bool m_kbdLogged = false;
+    void handleKeyboard();
+    void keyboardKey(int key, uint64_t mods);
+    bool keyboardCanType() const;
+    void stopKeyboardTyping();
     Draft *currentDraft();  // null when there is none
     bool draftHasContent(const Draft *d) const;
     Rect attachButtonRect() const;
