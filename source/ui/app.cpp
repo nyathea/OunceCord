@@ -128,7 +128,10 @@ constexpr float kVoicePanelH = 60;  // call status above the user panel
 // thickness 3, antialiased edge), plus a little room: scrolling lists keep
 // this much space at their edges so the outline isn't cut off.
 constexpr float kFocusPad = 8;
-constexpr int kAboutRows = 6;  // Settings > About: app version, build date, commit, HOS, platform, environment
+// Settings > About: app version, build date, branch, commit, HOS, platform,
+// environment. Release builds leave out the build date, branch and commit.
+constexpr int kAboutAll = 7;
+int aboutRows() { return SystemInfo::get().release ? kAboutAll - 3 : kAboutAll; }
 
 constexpr float kTextSize = 17;
 constexpr float kSmallSize = 14;
@@ -215,9 +218,10 @@ bool App::init()
     padInitializeDefault(&m_pad);
     hidInitializeTouchScreen();
     hidInitializeKeyboard();  // a USB keyboard types into the message box
+    m_motion.start();         // which way the console is held
 #if defined(__SWITCH2__)
     // The pointer area matches the UI's logical space.
-    Result prc = padPointerInitialize(&m_pointer, (s32)Renderer::kWidth, (s32)Renderer::kHeight);
+    Result prc = padPointerInitialize(&m_pointer, (s32)Renderer::width(), (s32)Renderer::height());
     m_pointerReady = R_SUCCEEDED(prc);
     if (!m_pointerReady)
         logf("app: padPointerInitialize failed 0x%x; mouse mode unavailable", prc);
@@ -371,6 +375,7 @@ void App::refreshAfterReconnect()
 
 void App::exit()
 {
+    m_motion.stop();
     appletUnhook(&m_appletHook);
     closeVideo();
     m_client.stop();
@@ -474,7 +479,7 @@ constexpr float kLoginRowH = 52, kLoginRowGap = 12;
 Rect loginCard(bool qr)
 {
     float w = qr ? kLoginCardWQr : kLoginCardWPlain;
-    return {Renderer::kWidth / 2 - w / 2, Renderer::kHeight / 2 - kLoginCardH / 2, w, kLoginCardH};
+    return {Renderer::width() / 2 - w / 2, Renderer::height() / 2 - kLoginCardH / 2, w, kLoginCardH};
 }
 
 // Keeps characters a code may contain; drops spaces and dashes.
@@ -733,8 +738,11 @@ void App::openLink(const std::string &link)
     }
     logf("app: opening a link in the browser (%zu chars)", url.size());
     Result rc;
-    if (appletGetAppletType() == AppletType_Application) {
-        // Running as a title: the full browser.
+    // The full browser when running as a title, and always on Ounce
+    // (Switch 2): kaiHEN has no applet mode, so the Wi-Fi browser isn't
+    // needed there.
+    const bool ounce = SystemInfo::get().platform == "Ounce";
+    if (ounce || appletGetAppletType() == AppletType_Application) {
         WebCommonConfig config;
         WebCommonReply reply;
         rc = webPageCreate(&config, url.c_str());
@@ -744,7 +752,8 @@ void App::openLink(const std::string &link)
             rc = webConfigShow(&config, &reply);
         }
     } else {
-        // From the album (an applet): only the Wi-Fi sign-in browser runs.
+        // From the album (an applet) on Switch 1: only the Wi-Fi sign-in
+        // browser runs.
         WebWifiConfig config;
         WebWifiReturnValue reply{};
         webWifiCreate(&config, nullptr, url.c_str(), Uuid{}, 0);
@@ -898,7 +907,7 @@ Rect App::emojiButtonRect() const
 
 Rect App::emojiCardRect() const
 {
-    float x = kGuildBarW + kChannelW + 16, w = Renderer::kWidth - x - 16;
+    float x = chatX() + 16, w = Renderer::width() - x - 16;
     float bottom = inputBoxRect().y - 8 - (replying() ? kReplyBarH : 0);
     return {x, 56, w, bottom - 56};
 }
@@ -1067,7 +1076,7 @@ void App::emojiMove(int dx, int dy)
 
 void App::handleEmojiInput(u64 down)
 {
-    u64 held = padGetButtons(&m_pad);
+    u64 held = turnDirections(padGetButtons(&m_pad));
     if (down & HidNpadButton_B) {
         m_emojiOpen = false;
         return;
@@ -1271,7 +1280,7 @@ std::vector<App::NavSpot> App::messageSpots(size_t li) const
     if (li >= m_layout.size())
         return spots;
     const MessageLayout &L = m_layout[li];
-    const float vx = kGuildBarW + kChannelW, vw = Renderer::kWidth - vx, tx = vx + kMsgTextX;
+    const float vx = chatX(), vw = Renderer::width() - vx, tx = vx + kMsgTextX;
     auto add = [&](Part p, float x, int row) {
         NavSpot n;
         n.part = p;
@@ -1375,7 +1384,7 @@ float App::focusX()
     for (const auto &n : composeSpots())
         if (n.item == ComposeItem::Text)
             return n.x;
-    return kGuildBarW + kChannelW + kMsgTextX + 100;
+    return chatX() + kMsgTextX + 100;
 }
 
 int App::newestVisibleMessage() const
@@ -1661,12 +1670,12 @@ void App::openProfile(size_t li)
 
 Rect App::profileCardRect() const
 {
-    return {Renderer::kWidth / 2 - 250, 40, 500, Renderer::kHeight - 80};
+    return {Renderer::width() / 2 - 250, 40, 500, Renderer::height() - 80};
 }
 
 void App::drawProfile()
 {
-    const float W = Renderer::kWidth, H = Renderer::kHeight;
+    const float W = Renderer::width(), H = Renderer::height();
     m_r.fillRect({0, 0, W, H}, Color(0, 0, 0, 150));
     Rect c = profileCardRect();
     bool failed = false;
@@ -2030,7 +2039,7 @@ const std::vector<Album::Item> &App::pickerItems() const
 
 Rect App::pickerTabRect(int tab) const
 {
-    return {Renderer::kWidth - 40 - 260 + tab * 132.0f, 20, 128, 34};
+    return {Renderer::width() - 40 - 260 + tab * 132.0f, 20, 128, 34};
 }
 
 void App::setPickerTab(int tab)
@@ -2073,7 +2082,7 @@ void App::pickerPick(int index)
 
 Rect App::pickerGridArea() const
 {
-    return {40, 72, Renderer::kWidth - 80, Renderer::kHeight - 72 - 44};
+    return {40, 72, Renderer::width() - 80, Renderer::height() - 72 - 44};
 }
 
 Rect App::pickerCellRect(int index) const
@@ -2156,7 +2165,7 @@ void App::handlePickerInput(u64 down, u64 held)
 
 void App::drawPicker()
 {
-    const float W = Renderer::kWidth, H = Renderer::kHeight;
+    const float W = Renderer::width(), H = Renderer::height();
     m_r.fillRect({0, 0, W, H}, col::scrim);
     m_r.drawText(40, 24, m_pickerTab ? "Attach a saved picture" : "Attach a screenshot", 22, col::bright);
     for (int t = 0; t < 2; t++) {
@@ -2289,8 +2298,8 @@ void App::sendDraft()
 
 Rect App::inputBoxRect() const
 {
-    float x = kGuildBarW + kChannelW, w = Renderer::kWidth - x;
-    return {x + 16, Renderer::kHeight - kHintsH - kInputH + 4 - m_inputExtraH, w - 32, kInputBoxH + m_inputExtraH};
+    float x = chatX(), w = Renderer::width() - x;
+    return {x + 16, Renderer::height() - kHintsH - kInputH + 4 - m_inputExtraH, w - 32, kInputBoxH + m_inputExtraH};
 }
 
 Rect App::sendButtonRect() const
@@ -2557,11 +2566,12 @@ void App::drawForum(Rect area)
     buildForumPosts();
 
     // Header: the forum's name and its guidelines.
-    drawIcon("forum", {area.x + 18, area.y + 13, 22, 22}, col::muted);
+    const float hx = area.x + 44;  // after the sidebar button
+    drawIcon("forum", {hx + 18, area.y + 13, 22, 22}, col::muted);
     float tw;
     {
         Renderer::Bold b(m_r);
-        tw = drawLabel(area.x + 46, area.y + 14, forum->name, 17, col::bright, area.w / 2);
+        tw = drawLabel(hx + 46, area.y + 14, forum->name, 17, col::bright, area.w / 2) + 44;
     }
     if (!forum->topic.empty()) {
         std::string topic = discord::emotesAsText(
@@ -2868,7 +2878,7 @@ constexpr float kGuildItem = 60;
 
 int App::hitGuild(float x, float y) const
 {
-    if (x >= kGuildBarW || m_screen != Screen::Main)
+    if (x >= kGuildBarW || m_screen != Screen::Main || !sidebarShown())
         return -1;
     float local = y - 8 + m_guildScroll;
     if (local < 0)
@@ -2880,9 +2890,9 @@ int App::hitGuild(float x, float y) const
 
 int App::hitChannelRow(float x, float y) const
 {
-    if (m_screen != Screen::Main || x < kGuildBarW || x >= kGuildBarW + kChannelW)
+    if (m_screen != Screen::Main || x < kGuildBarW || x >= kGuildBarW + kChannelW || !sidebarShown())
         return -1;
-    if (y < kHeaderH || y > Renderer::kHeight - bottomPanelH())
+    if (y < kHeaderH || y > Renderer::height() - bottomPanelH())
         return -1;
     float local = y - kHeaderH - 8 + m_channelScroll;
     if (local < 0)
@@ -2895,8 +2905,8 @@ int App::hitChannelRow(float x, float y) const
 
 Rect App::jumpPillRect() const
 {
-    float x = kGuildBarW + kChannelW, w = Renderer::kWidth - x;
-    float bottom = Renderer::kHeight - kHintsH - kInputH - m_inputExtraH - (replying() ? kReplyBarH : 0);
+    float x = chatX(), w = Renderer::width() - x;
+    float bottom = Renderer::height() - kHintsH - kInputH - m_inputExtraH - (replying() ? kReplyBarH : 0);
     return {x + w / 2 - 80, bottom - 36, 160, 28};
 }
 
@@ -2996,6 +3006,16 @@ void App::tapAt(float x, float y)
         }
         return;
     }
+    if (m_screen == Screen::Main && drawerWanted() && x >= kGuildBarW + kChannelW) {
+        m_pane = Pane::Messages;  // a tap beside the sheet puts it away
+        return;
+    }
+    if (m_screen == Screen::Main && !drawerWanted() && sidebarButtonRect().contains(x, y)) {
+        if (!m_client.ready())
+            return;  // greyed out while connecting
+        toggleSidebar();
+        return;
+    }
     if (m_screen == Screen::Main && m_openChannel) {
         if (hasMessagesBack() && messagesBackRect().contains(x, y)) {
             // Out of a forum post (or thread) to where it was opened from.
@@ -3071,6 +3091,8 @@ void App::tapAt(float x, float y)
     }
     for (PanelFocus f : {PanelFocus::Disconnect, PanelFocus::Mute, PanelFocus::Deafen, PanelFocus::Gear,
                          PanelFocus::Status}) {
+        if (!sidebarShown())
+            break;
         if (f == PanelFocus::Disconnect && !m_client.inVoice())
             continue;
         if (panelButtonRect(f).contains(x, y)) {
@@ -3078,7 +3100,7 @@ void App::tapAt(float x, float y)
             return;
         }
     }
-    if (x < kGuildBarW) {
+    if (sidebarShown() && x < kGuildBarW) {
         int index = hitGuild(x, y);
         if (index >= 0) {
             m_guildIndex = index;
@@ -3086,7 +3108,7 @@ void App::tapAt(float x, float y)
             m_channelsEntered = false;
             rebuildRows();
         }
-    } else if (x < kGuildBarW + kChannelW) {
+    } else if (sidebarShown() && x < kGuildBarW + kChannelW) {
         int index = hitChannelRow(x, y);
         if (index >= 0) {
             m_channelIndex = index;
@@ -3143,9 +3165,10 @@ App::ScrollTarget App::scrollTarget(float start_x)
         return {&m_profileScroller, &m_profileScroll, -1};
     if (m_pickerOpen)
         return {&m_pickerScroller, &m_pickerScroll, -1};
-    if (start_x >= kGuildBarW + kChannelW && inForum())
+    const float side = sidebarShown() ? kGuildBarW + kChannelW : 0;
+    if (start_x >= side && inForum())
         return {&m_forumScroller, &m_forumScroll, -1};
-    if (start_x >= kGuildBarW + kChannelW)
+    if (start_x >= side)
         return {&m_msgScroller, &m_msgScroll, 1};  // distance from the bottom
     if (start_x >= kGuildBarW)
         return {&m_channelScroller, &m_channelScroll, -1};
@@ -3203,6 +3226,7 @@ void App::handleTouch()
     bool down = hidGetTouchScreenStates(&state, 1) && state.count > 0;
     if (down) {
         float x = (float)state.touches[0].x, y = (float)state.touches[0].y;
+        screenToUi(x, y);
         m_mouseMode = false;  // touching the screen hands control back
         if (!m_touching) {
             m_touching = true;
@@ -3287,8 +3311,12 @@ u64 App::handlePointer()
     }
 
     m_mouseSide = m_pointer.side;
-    m_mouseX = std::clamp((float)m_pointer.x, 0.0f, Renderer::kWidth - 1);
-    m_mouseY = std::clamp((float)m_pointer.y, 0.0f, Renderer::kHeight - 1);
+    {
+        float px = (float)m_pointer.x, py = (float)m_pointer.y;
+        screenToUi(px, py);
+        m_mouseX = std::clamp(px, 0.0f, Renderer::width() - 1);
+        m_mouseY = std::clamp(py, 0.0f, Renderer::height() - 1);
+    }
     u32 held = padPointerGetButtons(&m_pointer);
     u32 pressed = padPointerGetButtonsDown(&m_pointer);
     u32 released = padPointerGetButtonsUp(&m_pointer);
@@ -3593,6 +3621,199 @@ void App::keyboardKey(int key, uint64_t mods)
         m_client.sendTyping(m_openChannel);
 }
 
+// --- Portrait ------------------------------------------------------------------
+
+bool App::sidebarCollapsed() const { return m_r.rotation() != 0 || m_settings.sidebar_collapsed; }
+
+bool App::drawerWanted() const
+{
+    // Not while connecting or reopening the last channel: the focus starts
+    // on the server list then, and would bring the sheet in for a moment.
+    return sidebarCollapsed() && m_screen == Screen::Main && m_pane != Pane::Messages && m_client.ready() &&
+           !m_restorePending;
+}
+
+bool App::sidebarShown() const { return !sidebarCollapsed() || drawerWanted(); }
+
+float App::chatX() const { return sidebarCollapsed() ? 0 : kGuildBarW + kChannelW; }
+
+Rect App::sidebarButtonRect() const { return {chatX() + 8, 4, 40, 40}; }
+
+void App::toggleSidebar()
+{
+    if (m_r.rotation()) {
+        // Portrait: bring the sheet in (it goes when a channel is picked).
+        m_pane = Pane::Channels;
+        m_channelsEntered = true;
+        m_panelFocus = PanelFocus::None;
+        return;
+    }
+    m_settings.sidebar_collapsed = !m_settings.sidebar_collapsed;
+    if (!m_settings.save())
+        logf("app: couldn't save settings");
+    if (m_settings.sidebar_collapsed)
+        m_pane = Pane::Messages;
+    m_layoutVersion = ~0u;  // the chat changed width
+    logf("app: sidebar %s", m_settings.sidebar_collapsed ? "collapsed" : "pinned");
+}
+
+void App::drawSidebarButton()
+{
+    // Three bars, like Discord's.
+    Rect b = sidebarButtonRect();
+    const bool ready = m_client.ready();  // greyed out while connecting
+    const bool hot = ready && hovering(b);
+    if (hot)
+        m_r.fillRoundRect(b, 8, col::hover);
+    Color c = !ready ? col::faint : hot ? col::bright : col::text;
+    for (int i = 0; i < 3; i++)
+        m_r.fillRoundRect({b.x + 10, b.y + 12 + i * 7.0f, 20, 2.5f}, 1.25f, c);
+}
+
+void App::drawLoading()
+{
+    const float W = Renderer::width(), H = Renderer::height();
+    // A soft band of light sweeps across every placeholder, top-left to
+    // bottom-right, every 1.6 s.
+    const float sweep = (float)(m_frameTime % 1600) / 1600.0f;
+    const float band = -400 + sweep * (W + H * 0.5f + 800);
+    auto shade = [&](float x, float y) {
+        float d = x + y * 0.5f - band;
+        float k = std::exp(-(d * d) / (2 * 150.0f * 150.0f));
+        auto mix = [&](uint8_t a, uint8_t b) { return (uint8_t)(a + (b - a) * 0.3f * k); };
+        Color a = col::bg_input, b = col::faint;
+        return Color(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b));
+    };
+    auto bar = [&](float x, float y, float w, float h) {
+        m_r.fillRoundRect({x, y, w, h}, h / 2, shade(x + w / 2, y));
+    };
+    auto dot = [&](float cx, float cy, float r) { m_r.fillCircle(cx, cy, r, shade(cx, cy)); };
+    // The same "random" widths every frame.
+    auto rnd = [](int i) {
+        float v = std::sin(i * 12.9898f) * 43758.5453f;
+        return v - std::floor(v);
+    };
+
+    if (!sidebarCollapsed()) {
+        m_r.fillRect({0, 0, kGuildBarW, H}, col::bg_guilds);
+        for (int i = 0; 14 + i * 60.0f + 48 < H; i++) {
+            const float gy = 14 + i * 60.0f;
+            m_r.fillShape({kGuildBarW / 2 - 24, gy, 48, 48}, Shape::Squircle, shade(kGuildBarW / 2, gy + 24));
+            if (i == 0)
+                m_r.fillRect({18, 14 + 60.0f - 6, kGuildBarW - 36, 2}, col::bg_input);  // under Home
+        }
+        const float lx = kGuildBarW, lh = H - bottomPanelH();
+        m_r.fillRect({lx, 0, kChannelW, lh}, col::bg_channels);
+        bar(lx + 16, 17, 130, 14);  // the server's name
+        m_r.fillRect({lx, kHeaderH - 1, kChannelW, 1}, col::bg_guilds);
+        float y = kHeaderH + 18;
+        for (int i = 0; y + 20 < lh; i++) {
+            if (i % 6 == 0) {
+                bar(lx + 14, y + 4, 60 + 50 * rnd(i), 9);  // a category
+                y += 30;
+                continue;
+            }
+            bar(lx + 16, y + 6, 16, 16);
+            bar(lx + 42, y + 8, (kChannelW - 70) * (0.35f + 0.5f * rnd(i)), 12);
+            y += kRowH;
+        }
+        const float py = H - kUserPanelH;
+        m_r.fillRect({lx, py, kChannelW, kUserPanelH}, col::bg_panel);
+        dot(lx + 28, py + kUserPanelH / 2, 16);
+        bar(lx + 52, py + kUserPanelH / 2 - 12, 90, 11);
+        bar(lx + 52, py + kUserPanelH / 2 + 4, 56, 9);
+    }
+
+    const float cx = chatX(), cw = W - cx;
+    const float bottom = H - kHintsH - kInputH;
+    m_r.fillRect({cx, kHeaderH, cw, bottom - kHeaderH}, col::bg_messages);
+    Rect b = sidebarButtonRect();
+    bar(b.x + b.w + 12, 17, 150, 14);  // the channel's name
+    float y = kHeaderH + 20;
+    for (int i = 0;; i++) {
+        int lines = 1 + (int)(rnd(i + 40) * 3);
+        float h = 26 + lines * 22;
+        if (y + h > bottom - 12)
+            break;
+        dot(cx + 36, y + 20, 20);
+        bar(cx + 72, y + 4, 80 + 70 * rnd(i + 80), 13);
+        bar(cx + 72 + 80 + 70 * rnd(i + 80) + 10, y + 6, 46, 9);  // the time
+        for (int j = 0; j < lines; j++)
+            bar(cx + 72, y + 30 + j * 22, (cw - 120) * (0.3f + 0.65f * rnd(i * 7 + j)), 12);
+        y += h + 22;
+    }
+    m_r.fillRect({cx, bottom, cw, kInputH}, col::bg_messages);
+    m_r.fillRoundRect({cx + 16, bottom + 4, cw - 32, kInputBoxH}, 8, shade(cx + cw / 2, bottom));
+}
+
+void App::updateRotation()
+{
+    int want = 0;
+    if (m_settings.portrait && m_motion.running()) {
+        Orientation o = m_motion.orientation();
+        want = o == Orientation::PortraitCW ? 1 : o == Orientation::PortraitCCW ? 3 : 0;
+    }
+    if (want == m_r.rotation())
+        return;
+    m_r.setRotation(want);
+    // Everything laid out for the old width goes again.
+    m_layoutVersion = ~0u;
+    m_rowsVersion = ~0u;
+    m_mouseMode = false;
+    m_touching = false;
+}
+
+void App::screenToUi(float &x, float &y) const
+{
+    // Touch and the mouse report the screen as 1280x720, however it's held.
+    const float px = x, py = y;
+    if (m_r.rotation() == 1) {
+        x = 720 - py;
+        y = px;
+    } else if (m_r.rotation() == 3) {
+        x = py;
+        y = 1280 - px;
+    }
+}
+
+u64 App::turnDirections(u64 b) const
+{
+    // Held on its side, the d-pad and sticks turn too: "up" on a turned
+    // Joy-Con points along the screen. Map each to the way it points now.
+    const int rot = m_r.rotation();
+    if (!rot)
+        return b;
+    static const u64 groups[3][4] = {
+        {HidNpadButton_Up, HidNpadButton_Right, HidNpadButton_Down, HidNpadButton_Left},
+        {HidNpadButton_StickLUp, HidNpadButton_StickLRight, HidNpadButton_StickLDown, HidNpadButton_StickLLeft},
+        {HidNpadButton_StickRUp, HidNpadButton_StickRRight, HidNpadButton_StickRDown, HidNpadButton_StickRLeft},
+    };
+    const int shift = rot == 1 ? 1 : 3;  // clockwise: up -> right
+    for (const auto &g : groups) {
+        u64 mask = g[0] | g[1] | g[2] | g[3];
+        u64 in = b & mask;
+        b &= ~mask;
+        for (int i = 0; i < 4; i++)
+            if (in & g[i])
+                b |= g[(i + shift) % 4];
+    }
+    return b;
+}
+
+HidAnalogStickState App::stickPos(int stick)
+{
+    HidAnalogStickState s = padGetStickPos(&m_pad, stick);
+    const s32 x = s.x, y = s.y;
+    if (m_r.rotation() == 1) {
+        s.x = y;
+        s.y = -x;
+    } else if (m_r.rotation() == 3) {
+        s.x = -y;
+        s.y = x;
+    }
+    return s;
+}
+
 void App::handleInput()
 {
     padUpdate(&m_pad);
@@ -3600,8 +3821,8 @@ void App::handleInput()
     u64 held = padGetButtons(&m_pad);
 
     u64 ignore = handlePointer();
-    down &= ~ignore;
-    held &= ~ignore;
+    down = turnDirections(down & ~ignore);
+    held = turnDirections(held & ~ignore);
     // D-pad navigation hands control back to the focus-based UI.
     if (m_mouseMode && (down & (HidNpadButton_Up | HidNpadButton_Down | HidNpadButton_Left | HidNpadButton_Right))) {
         m_mouseMode = false;
@@ -3655,7 +3876,7 @@ void App::handleInput()
             m_profileScroll -= 400;
         if (down & HidNpadButton_ZR)
             m_profileScroll += 400;
-        HidAnalogStickState rs = padGetStickPos(&m_pad, 1);
+        HidAnalogStickState rs = stickPos(1);
         if (!(ignore & HidNpadButton_StickR) && std::abs(rs.y) > 6000)
             m_profileScroll -= rs.y / 32767.0f * 14;
         if (m_profileScroll != before) {
@@ -3795,7 +4016,7 @@ void App::handleInput()
             else if (n)
                 moveMessageSelection(dir * n + (sel < 0 ? dir : 0));
         }
-        HidAnalogStickState rs = padGetStickPos(&m_pad, 1);
+        HidAnalogStickState rs = stickPos(1);
         bool rs_is_wheel = (ignore & HidNpadButton_StickR) != 0;
         float push = std::abs(rs.y) / 32767.0f;
         if (!rs_is_wheel && m_pane == Pane::Messages && push > 0.25f) {
@@ -3829,6 +4050,8 @@ bool App::frame()
         m_frameTime = now;
     }
     m_client.update();
+    m_motion.update(m_frameTime, appletGetOperationMode() == AppletOperationMode_Handheld);
+    updateRotation();
     if (uint32_t n = m_client.connectionCount(); n != m_seenConnections) {
         bool first = m_seenConnections == 0;
         m_seenConnections = n;
@@ -3874,7 +4097,7 @@ bool App::frame()
 
 void App::drawLogin()
 {
-    const float W = Renderer::kWidth, H = Renderer::kHeight;
+    const float W = Renderer::width(), H = Renderer::height();
     m_r.fillRect({0, 0, W, H}, col::bg_guilds);
     Rect card = loginCard(m_settings.qr_login);
     m_r.fillRoundRect(card, 10, col::bg_card);
@@ -4032,19 +4255,42 @@ void App::drawQrPanel(Rect area)
 
 void App::drawMain()
 {
-    const float H = Renderer::kHeight, W = Renderer::kWidth;
+    const float H = Renderer::height(), W = Renderer::width();
     m_guildIndex = std::clamp(m_guildIndex, 0, (int)m_client.guilds().size());
     rebuildRows();
-    drawGuildBar({0, 0, kGuildBarW, H});
-    drawChannelList({kGuildBarW, 0, kChannelW, H - bottomPanelH()});
-    if (m_client.inVoice())
-        drawVoicePanel({kGuildBarW, H - kUserPanelH - kVoicePanelH, kChannelW, kVoicePanelH});
-    drawUserPanel({kGuildBarW, H - kUserPanelH, kChannelW, kUserPanelH});
-    drawMessages({kGuildBarW + kChannelW, 0, W - kGuildBarW - kChannelW, H - kHintsH});
-    drawHints({kGuildBarW + kChannelW, H - kHintsH, W - kGuildBarW - kChannelW, kHintsH});
+    auto drawSidebar = [&] {
+        drawGuildBar({0, 0, kGuildBarW, H});
+        drawChannelList({kGuildBarW, 0, kChannelW, H - bottomPanelH()});
+        if (m_client.inVoice())
+            drawVoicePanel({kGuildBarW, H - kUserPanelH - kVoicePanelH, kChannelW, kVoicePanelH});
+        drawUserPanel({kGuildBarW, H - kUserPanelH, kChannelW, kUserPanelH});
+    };
+    const float cx = chatX();
+    if (!sidebarCollapsed())
+        drawSidebar();
+    drawMessages({cx, 0, W - cx, H - kHintsH});
+    drawSidebarButton();
+    drawHints({cx, H - kHintsH, W - cx, kHintsH});
+    // The sheet eases in and out over about a fifth of a second.
+    const float target = drawerWanted() ? 1.0f : 0.0f;
+    m_drawerT += (target - m_drawerT) * (1 - std::exp(-m_frameDt * 20));
+    if (std::fabs(target - m_drawerT) < 0.005f)
+        m_drawerT = target;
+    if (sidebarCollapsed() && m_drawerT > 0) {
+        const float sw = kGuildBarW + kChannelW;
+        m_r.fillRect({0, 0, W, H}, Color(0, 0, 0, (uint8_t)(150 * m_drawerT)));
+        m_r.setOffsetX(-sw * (1 - m_drawerT));
+        drawSidebar();
+        m_r.fillRect({sw, 0, 3, H}, Color(0, 0, 0, 70));  // its edge
+        m_r.setOffsetX(0);
+    }
 
-    if (!m_client.ready()) {
-        // Connecting overlay.
+    if (!m_client.ready())
+        drawLoading();
+    // A box only when something's wrong: offline, or the gateway reported
+    // an error (a plain connect has no detail).
+    if (!m_client.ready() && (!netIsConnected() || m_client.status() == discord::GatewayStatus::Fatal ||
+                              !m_client.statusDetail().empty())) {
         Rect box{W / 2 - 220, H / 2 - 60, 440, 120};
         m_r.fillRect({0, 0, W, H}, Color(0, 0, 0, 140));
         m_r.fillRoundRect(box, 10, col::bg_card);
@@ -4440,14 +4686,14 @@ float App::bottomPanelH() const
 
 Rect App::panelButtonRect(PanelFocus f) const
 {
-    float gx = kGuildBarW + kChannelW - 44, gy = Renderer::kHeight - kUserPanelH + 12;
+    float gx = kGuildBarW + kChannelW - 44, gy = Renderer::height() - kUserPanelH + 12;
     switch (f) {
     case PanelFocus::Mute: return {gx - 72, gy, 32, 32};
     case PanelFocus::Deafen: return {gx - 36, gy, 32, 32};
-    case PanelFocus::Disconnect: return {gx, Renderer::kHeight - kUserPanelH - kVoicePanelH + 14, 32, 32};
+    case PanelFocus::Disconnect: return {gx, Renderer::height() - kUserPanelH - kVoicePanelH + 14, 32, 32};
     case PanelFocus::Status: {
         float x = kGuildBarW + 6;
-        return {x, Renderer::kHeight - kUserPanelH + 6, gx - 72 - 6 - x, kUserPanelH - 12};
+        return {x, Renderer::height() - kUserPanelH + 6, gx - 72 - 6 - x, kUserPanelH - 12};
     }
     default: return {gx, gy, 32, 32};
     }
@@ -4515,7 +4761,7 @@ Rect App::statusMenuRect() const
 {
     float h = 4 * kStatusItemH + 12;
     float x = kGuildBarW + 8, w = kChannelW - 16;
-    return {x, Renderer::kHeight - kUserPanelH - 6 - h, w, h};
+    return {x, Renderer::height() - kUserPanelH - 6 - h, w, h};
 }
 
 Rect App::statusMenuItemRect(int i) const
@@ -4610,7 +4856,7 @@ constexpr float kSettingsW = 640, kSettingsRowH = 52, kSettingsHeadH = 34;
 
 Rect App::settingsCardRect() const
 {
-    return {Renderer::kWidth / 2 - kSettingsW / 2, 36, kSettingsW, Renderer::kHeight - 72};
+    return {Renderer::width() / 2 - kSettingsW / 2, 36, kSettingsW, Renderer::height() - 72};
 }
 
 Rect App::settingsListRect() const
@@ -4657,9 +4903,10 @@ std::vector<App::SettingItem> App::settingItems() const
     case SettingPage::Experimental:
         row(SettingRow::QrLogin, 72);
         row(SettingRow::Videos, 72);
+        row(SettingRow::Portrait, 72);
         break;
     case SettingPage::About:
-        for (int i = 0; i < kAboutRows; i++)
+        for (int i = 0; i < aboutRows(); i++)
             row(SettingRow::Info, 48, i);
         break;
     }
@@ -4759,6 +5006,7 @@ void App::changeSetting(SettingRow row, int dir)
     case SettingRow::Touch: m_settings.touch = !m_settings.touch; break;
     case SettingRow::QrLogin: m_settings.qr_login = !m_settings.qr_login; break;
     case SettingRow::Videos: m_settings.videos = !m_settings.videos; break;
+    case SettingRow::Portrait: m_settings.portrait = !m_settings.portrait; break;
     case SettingRow::LogOut:
         if (m_frameTime < m_logoutArmedUntil) {
             // Ends the session on Discord's side too, so the token is useless.
@@ -4812,8 +5060,8 @@ bool App::hasMessagesBack() const { return m_openChannel && (m_openForum || m_th
 
 Rect App::messagesBackRect() const
 {
-    float x = kGuildBarW + kChannelW;
-    return {x + 8, 4, 40, 40};
+    Rect b = sidebarButtonRect();
+    return {b.x + b.w + 4, 4, 40, 40};
 }
 
 Rect App::settingsBackRect() const
@@ -4824,7 +5072,7 @@ Rect App::settingsBackRect() const
 
 void App::drawSettings()
 {
-    const float W = Renderer::kWidth, H = Renderer::kHeight;
+    const float W = Renderer::width(), H = Renderer::height();
     m_r.fillRect({0, 0, W, H}, Color(0, 0, 0, 150));
     Rect c = settingsCardRect();
     m_r.fillRoundRect(c, 12, col::bg_card);
@@ -4902,10 +5150,13 @@ void App::drawSettings()
         }
         if (it.row == SettingRow::Info) {
             // About: label and value, read only.
-            const std::pair<const char *, const std::string *> rows[kAboutRows] = {
-                {"App version", &si.app}, {"Build date", &si.build_date}, {"Commit", &si.commit},
+            const std::pair<const char *, const std::string *> all[kAboutAll] = {
+                {"App version", &si.app}, {"Build date", &si.build_date}, {"Branch", &si.branch}, {"Commit", &si.commit},
                 {"HOS version", &si.hos}, {"Platform", &si.platform},     {"Environment", &si.environment}};
-            const auto &p = rows[std::clamp(it.info, 0, kAboutRows - 1)];
+            int idx = std::clamp(it.info, 0, aboutRows() - 1);
+            if (si.release && idx > 0)
+                idx += 3;  // past the build date, branch and commit
+            const auto &p = all[idx];
             m_r.fillRoundRect(r, 8, col::bg_input);
             if (focus && !m_mouseMode)
                 drawFocusRing(r, 8);
@@ -4977,6 +5228,12 @@ void App::drawSettings()
             desc = "Log in by scanning a code with the Discord app. Discord often asks for a captcha here, which "
                    "OunceCord can't show.";
             on = m_settings.qr_login;
+            break;
+        case SettingRow::Portrait:
+            label = "Portrait mode";
+            desc = "Turn the console on its side (handheld) and the app turns with it. The layout isn't made for "
+                   "it yet.";
+            on = m_settings.portrait;
             break;
         case SettingRow::Videos:
             label = "Videos";
@@ -5657,7 +5914,7 @@ void App::drawMessages(Rect area)
         return;
     }
     std::string title = ch->label();
-    float tx0 = area.x + 18;
+    float tx0 = sidebarButtonRect().x + sidebarButtonRect().w + 10;
     if (hasMessagesBack()) {
         // A forum post or thread: a back arrow to where it was opened from
         // (B does the same on a controller).
@@ -6235,12 +6492,12 @@ void App::updateVideo()
 
 Rect App::videoBarRect() const
 {
-    return {150, Renderer::kHeight - 46, Renderer::kWidth - 300, 14};
+    return {150, Renderer::height() - 46, Renderer::width() - 300, 14};
 }
 
 Rect App::videoCloseRect() const
 {
-    return {Renderer::kWidth - 24 - 100, 20, 100, 36};
+    return {Renderer::width() - 24 - 100, 20, 100, 36};
 }
 
 void App::handleVideoInput(u64 down)
@@ -6300,7 +6557,7 @@ void App::videoTap(float x, float y)
 
 void App::drawVideo()
 {
-    const float W = Renderer::kWidth, H = Renderer::kHeight;
+    const float W = Renderer::width(), H = Renderer::height();
     const Color light = Color::hex(0xdcdee3), dim = Color::hex(0x959ba5);
     m_r.fillRect({0, 0, W, H}, Color(0, 0, 0, 255));
     const ImageBlock &b = m_videoBlock;
@@ -6413,7 +6670,7 @@ void App::openViewer(size_t layout, size_t image)
 
 Rect App::viewerSaveRect() const
 {
-    return {Renderer::kWidth - 24 - 120, 20, 120, 36};
+    return {Renderer::width() - 24 - 120, 20, 120, 36};
 }
 
 void App::saveViewerImage()
@@ -6448,7 +6705,7 @@ void App::drawToast()
     if (m_toast.empty() || m_frameTime >= m_toastUntil)
         return;
     float tw = m_r.measureText(m_toast, 15);
-    Rect r{Renderer::kWidth / 2 - tw / 2 - 18, 18, tw + 36, 34};
+    Rect r{Renderer::width() / 2 - tw / 2 - 18, 18, tw + 36, 34};
     m_r.fillRoundRect(r, 17, m_toastOk ? Color::hex(0x248046) : col::danger);
     m_r.drawText(r.x + 18, r.y + 7, m_toast, 15, col::on_accent);
 }
@@ -6479,7 +6736,7 @@ void App::handleViewerInput(u64 down)
 
 void App::drawViewer()
 {
-    const float W = Renderer::kWidth, H = Renderer::kHeight;
+    const float W = Renderer::width(), H = Renderer::height();
     m_r.fillRect({0, 0, W, H}, Color(0, 0, 0, 225));
     if (m_viewerIndex >= m_viewerImages.size())
         return;

@@ -2,7 +2,9 @@
 //
 // A batched 2D renderer on OpenGL ES 3 (EGL on the default NWindow), with
 // text from FreeType. Coordinates are in a 1280x720 logical space, scaled to
-// the real surface size.
+// the real surface size. For portrait the space turns to 720x1280: the UI is
+// drawn into an off-screen image that size, then copied to the screen turned
+// a quarter turn.
 #pragma once
 
 #include <cstdint>
@@ -38,7 +40,17 @@ struct Rect {
 
 class Renderer {
 public:
-    static constexpr float kWidth = 1280, kHeight = 720;
+    // The UI's logical size: 1280x720, or 720x1280 while turned for portrait.
+    static float width() { return s_width; }
+    static float height() { return s_height; }
+    // How the console is held: 0 landscape, 1 turned a quarter turn
+    // clockwise, 3 counter-clockwise. The UI is drawn upright for the person
+    // holding it. Call between frames.
+    void setRotation(int quarter_turns);
+    int rotation() const { return m_rotation; }
+    // Shifts everything drawn after it across by dx (logical units), for
+    // sliding a panel in. Reset each frame.
+    void setOffsetX(float dx);
 
     bool init();
     void exit();
@@ -117,7 +129,16 @@ private:
     EGLContext m_context = EGL_NO_CONTEXT;
     EGLSurface m_surface = EGL_NO_SURFACE;
     int m_surfaceW = 1280, m_surfaceH = 720;
+    // What's drawn into: the surface, or the turned off-screen image.
+    int m_targetW = 1280, m_targetH = 720;
     float m_scale = 1;
+    static constexpr float kBaseHeight = 720;  // logical height in landscape
+    static inline float s_width = 1280, s_height = 720;
+    int m_rotation = 0;
+    GLuint m_fbo = 0, m_fboTex = 0;
+    void presentRotated();
+    float m_offPx = 0;
+    void offsetVerts();
 
     GLuint m_program = 0, m_vao = 0, m_vbo = 0, m_atlasTex = 0;
     GLint m_uScreen = -1;

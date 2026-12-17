@@ -229,7 +229,11 @@ bool Renderer::init()
     eglSwapInterval(m_display, 1);
     eglQuerySurface(m_display, m_surface, EGL_WIDTH, &m_surfaceW);
     eglQuerySurface(m_display, m_surface, EGL_HEIGHT, &m_surfaceH);
-    m_scale = (float)m_surfaceH / kHeight;
+    m_scale = (float)m_surfaceH / kBaseHeight;
+    m_targetW = m_surfaceW;
+    m_targetH = m_surfaceH;
+    s_width = m_surfaceW / m_scale;
+    s_height = kBaseHeight;
     logf("render: %s, surface %dx%d", (const char *)glGetString(GL_RENDERER), m_surfaceW,
          m_surfaceH);
 
@@ -505,9 +509,113 @@ const Renderer::Glyph *Renderer::glyph(uint32_t cp, int px)
     return &(m_glyphs[key] = g);
 }
 
+void Renderer::setRotation(int quarter_turns)
+{
+    quarter_turns = quarter_turns == 1 || quarter_turns == 3 ? quarter_turns : 0;
+    if (quarter_turns == m_rotation)
+        return;
+    if (quarter_turns && !m_fbo) {
+        // The turned image: the surface's size, on its side.
+        glGenTextures(1, &m_fboTex);
+        glBindTexture(GL_TEXTURE_2D, m_fboTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, m_surfaceH, m_surfaceW, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &m_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_fboTex, 0);
+        GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (st != GL_FRAMEBUFFER_COMPLETE) {
+            logf("render: the portrait framebuffer is incomplete (0x%x), staying landscape", st);
+            glDeleteFramebuffers(1, &m_fbo);
+            glDeleteTextures(1, &m_fboTex);
+            m_fbo = m_fboTex = 0;
+            return;
+        }
+    }
+    m_rotation = quarter_turns;
+    if (m_rotation) {
+        m_targetW = m_surfaceH;
+        m_targetH = m_surfaceW;
+    } else {
+        m_targetW = m_surfaceW;
+        m_targetH = m_surfaceH;
+    }
+    s_width = m_targetW / m_scale;
+    s_height = m_targetH / m_scale;
+    logf("render: %s (%.0fx%.0f)", m_rotation == 1 ? "portrait, turned clockwise"
+                                   : m_rotation == 3 ? "portrait, turned counter-clockwise"
+                                                     : "landscape",
+         s_width, s_height);
+}
+
+void Renderer::presentRotated()
+{
+    m_offPx = 0;
+    // The turned image onto the screen, upright for whoever holds it. For a
+    // screen pixel (X, Y), the UI point it shows is, as a fraction of the
+    // UI (s across, t down): clockwise s = 1 - Y/H, t = X/W; counter-
+    // clockwise s = Y/H, t = 1 - X/W. The image is stored bottom-up, so
+    // its v is 1 - t.
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, m_surfaceW, m_surfaceH);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    const float W = (float)m_surfaceW, H = (float)m_surfaceH;
+    auto uv = [&](float X, float Y, float &u, float &v) {
+        float s_ = m_rotation == 1 ? 1 - Y / H : Y / H;
+        float t_ = m_rotation == 1 ? X / W : 1 - X / W;
+        u = s_;
+        v = 1 - t_;
+    };
+    Vertex q[4];
+    const float xs[4] = {0, W, 0, W}, ys[4] = {0, 0, H, H};
+    for (int i = 0; i < 4; i++) {
+        q[i] = {xs[i], ys[i], 0, 0, 255, 255, 255, 255};
+        uv(xs[i], ys[i], q[i].u, q[i].v);
+    }
+    m_verts = {q[0], q[1], q[2], q[1], q[3], q[2]};
+    glDisable(GL_BLEND);  // copy as is
+    glUseProgram(m_imageProgram);
+    glUniform2f(m_uImgScreen, W, H);
+    glUniform4f(m_uImgRect, 0, 0, W, H);
+    glUniform1i(m_uImgShape, 2);
+    glUniform1f(m_uImgRadius, 0.0f);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m_fboTex);
+    glBindVertexArray(m_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+    offsetVerts();
+    glBufferData(GL_ARRAY_BUFFER, m_verts.size() * sizeof(Vertex), m_verts.data(), GL_STREAM_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)m_verts.size());
+    m_verts.clear();
+    glEnable(GL_BLEND);
+}
+
+void Renderer::setOffsetX(float dx)
+{
+    flush();
+    m_offPx = dx * m_scale;
+    if (!m_clips.empty())
+        applyClip();  // at the new offset
+}
+
+void Renderer::offsetVerts()
+{
+    if (m_offPx != 0)
+        for (Vertex &v : m_verts)
+            v.x += m_offPx;
+}
+
 void Renderer::beginFrame(Color clear)
 {
-    glViewport(0, 0, m_surfaceW, m_surfaceH);
+    m_offPx = 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, m_rotation ? m_fbo : 0);
+    glViewport(0, 0, m_targetW, m_targetH);
     glDisable(GL_SCISSOR_TEST);
     glClearColor(clear.r / 255.0f, clear.g / 255.0f, clear.b / 255.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -518,6 +626,8 @@ void Renderer::beginFrame(Color clear)
 void Renderer::endFrame()
 {
     flush();
+    if (m_rotation)
+        presentRotated();
     eglSwapBuffers(m_display, m_surface);
 }
 
@@ -526,7 +636,7 @@ void Renderer::flush()
     if (m_verts.empty())
         return;
     glUseProgram(m_program);
-    glUniform2f(m_uScreen, (float)m_surfaceW, (float)m_surfaceH);
+    glUniform2f(m_uScreen, (float)m_targetW, (float)m_targetH);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_atlasTex);
     if (m_atlasDirty) {
@@ -536,6 +646,7 @@ void Renderer::flush()
     }
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+    offsetVerts();
     glBufferData(GL_ARRAY_BUFFER, m_verts.size() * sizeof(Vertex), m_verts.data(), GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)m_verts.size());
     m_verts.clear();
@@ -746,14 +857,15 @@ void Renderer::drawImage(GLuint tex, Rect r, Shape shape, Color tint)
     float s = m_scale;
     pushQuad(r.x * s, r.y * s, (r.x + r.w) * s, (r.y + r.h) * s, 0, 0, 1, 1, tint);
     glUseProgram(m_imageProgram);
-    glUniform2f(m_uImgScreen, (float)m_surfaceW, (float)m_surfaceH);
-    glUniform4f(m_uImgRect, r.x * s, r.y * s, r.w * s, r.h * s);
+    glUniform2f(m_uImgScreen, (float)m_targetW, (float)m_targetH);
+    glUniform4f(m_uImgRect, r.x * s + m_offPx, r.y * s, r.w * s, r.h * s);
     glUniform1i(m_uImgShape, shape == Shape::Circle ? 0 : shape == Shape::Squircle ? 1 : 2);
     glUniform1f(m_uImgRadius, shape == Shape::Rect ? 0.0f : 6.0f * s);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, tex);
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+    offsetVerts();
     glBufferData(GL_ARRAY_BUFFER, m_verts.size() * sizeof(Vertex), m_verts.data(), GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)m_verts.size());
     m_verts.clear();
@@ -766,8 +878,8 @@ void Renderer::drawOutline(Rect r, Shape shape, float radius, float gap, float t
     pushQuad((r.x - pad) * s, (r.y - pad) * s, (r.x + r.w + pad) * s, (r.y + r.h + pad) * s, 0, 0, 1, 1,
              Color(255, 255, 255));
     glUseProgram(m_outlineProgram);
-    glUniform2f(m_uOlScreen, (float)m_surfaceW, (float)m_surfaceH);
-    glUniform4f(m_uOlRect, r.x * s, r.y * s, r.w * s, r.h * s);
+    glUniform2f(m_uOlScreen, (float)m_targetW, (float)m_targetH);
+    glUniform4f(m_uOlRect, r.x * s + m_offPx, r.y * s, r.w * s, r.h * s);
     glUniform1i(m_uOlShape, shape == Shape::Circle ? 0 : shape == Shape::Squircle ? 1 : 2);
     float rad = shape == Shape::Rect ? 0.0f : std::min(radius, std::min(r.w, r.h) / 2);
     glUniform1f(m_uOlRadius, rad * s);
@@ -778,6 +890,7 @@ void Renderer::drawOutline(Rect r, Shape shape, float radius, float gap, float t
     glUniform1f(m_uOlPhase, phase);
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+    offsetVerts();
     glBufferData(GL_ARRAY_BUFFER, m_verts.size() * sizeof(Vertex), m_verts.data(), GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)m_verts.size());
     m_verts.clear();
@@ -791,7 +904,7 @@ void Renderer::drawNv12(GLuint y_tex, GLuint uv_tex, Rect r, bool bt709)
     float s = m_scale;
     pushQuad(r.x * s, r.y * s, (r.x + r.w) * s, (r.y + r.h) * s, 0, 0, 1, 1, Color(255, 255, 255));
     glUseProgram(m_nv12Program);
-    glUniform2f(m_uNvScreen, (float)m_surfaceW, (float)m_surfaceH);
+    glUniform2f(m_uNvScreen, (float)m_targetW, (float)m_targetH);
     glUniform1i(m_uNvBt709, bt709 ? 1 : 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, uv_tex);
@@ -799,6 +912,7 @@ void Renderer::drawNv12(GLuint y_tex, GLuint uv_tex, Rect r, bool bt709)
     glBindTexture(GL_TEXTURE_2D, y_tex);
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+    offsetVerts();
     glBufferData(GL_ARRAY_BUFFER, m_verts.size() * sizeof(Vertex), m_verts.data(), GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)m_verts.size());
     m_verts.clear();
@@ -817,7 +931,7 @@ void Renderer::applyClip()
     int w = (int)ceilf(r.w * m_scale);
     int h = (int)ceilf(r.h * m_scale);
     // GL's origin is the bottom-left corner.
-    glScissor(x, m_surfaceH - (y + h), w < 0 ? 0 : w, h < 0 ? 0 : h);
+    glScissor(x + (int)lroundf(m_offPx), m_targetH - (y + h), w < 0 ? 0 : w, h < 0 ? 0 : h);
 }
 
 void Renderer::pushClip(Rect r)

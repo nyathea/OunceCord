@@ -42,6 +42,8 @@ std::string Settings::toJson() const
     v.set("touch", json::Value::boolean(touch));
     v.set("qr_login", json::Value::boolean(qr_login));
     v.set("videos", json::Value::boolean(videos));
+    v.set("portrait", json::Value::boolean(portrait));
+    v.set("sidebar_collapsed", json::Value::boolean(sidebar_collapsed));
     v.set("clock24", json::Value::boolean(clock24));
     v.set("date_format", json::Value::string(date_format == DateFormat::MDY   ? "mdy"
                                              : date_format == DateFormat::DMY ? "dmy"
@@ -76,6 +78,10 @@ Settings Settings::fromJson(const std::string &text)
         s.qr_login = v["qr_login"].asBool();
     if (v["videos"].isBool())
         s.videos = v["videos"].asBool();
+    if (v["portrait"].isBool())
+        s.portrait = v["portrait"].asBool();
+    if (v["sidebar_collapsed"].isBool())
+        s.sidebar_collapsed = v["sidebar_collapsed"].asBool();
     if (v["clock24"].isBool())
         s.clock24 = v["clock24"].asBool();
     std::string df = v["date_format"].str();

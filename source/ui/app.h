@@ -11,6 +11,7 @@
 
 #include <switch.h>
 
+#include "ui/motion.h"
 #include "discord/auth.h"
 #include "discord/client.h"
 #include "discord/mentions.h"
@@ -221,6 +222,28 @@ private:
     uint64_t m_restoreSince = 0;
     uint32_t m_seenConnections = 0;
     bool m_woke = false;  // set by the applet hook on resume from sleep
+    // The console's motion sensor: which way it's held (for portrait mode).
+    ConsoleMotion m_motion;
+    // Portrait: follow the console's orientation (when the setting is on),
+    // and turn input to match the turned screen.
+    void updateRotation();
+    void screenToUi(float &x, float &y) const;  // touch/mouse point -> UI point
+    u64 turnDirections(u64 buttons) const;       // d-pad and stick directions
+    HidAnalogStickState stickPos(int stick);
+    // The server/channel sidebar: pinned beside the chat, or collapsed
+    // (always in portrait). Collapsed, it comes in as a sheet over the chat
+    // while it has the focus, and goes when a channel is picked.
+    bool sidebarCollapsed() const;
+    bool drawerWanted() const;  // collapsed, and the sidebar has the focus
+    bool sidebarShown() const;  // can be seen and tapped now
+    float chatX() const;        // where the chat starts
+    Rect sidebarButtonRect() const;
+    void toggleSidebar();
+    void drawSidebarButton();
+    // While connecting: shimmering placeholders where the servers, channels
+    // and messages will be.
+    void drawLoading();
+    float m_drawerT = 0;  // the sheet: 0 away .. 1 all the way in
     AppletHookCookie m_appletHook{};
     static void onAppletHook(AppletHookType type, void *param);
     void trackPlace();
@@ -484,7 +507,7 @@ private:
     enum class SettingPage { Main, Appearance, Time, Input, Experimental, About };
     enum class SettingRow {
         PageAppearance, PageTime, PageInput, PageExperimental, PageAbout, LogOut,
-        Theme, Clock, Date, Mouse, MouseHand, Touch, QrLogin, Videos,
+        Theme, Clock, Date, Mouse, MouseHand, Touch, QrLogin, Videos, Portrait,
         Info,  // a line of the About page
     };
     struct SettingItem {
