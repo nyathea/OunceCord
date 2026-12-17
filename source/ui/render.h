@@ -39,6 +39,12 @@ struct Rect {
 class Renderer {
 public:
     static constexpr float kWidth = 1280, kHeight = 720;
+    // The UI's logical size.
+    static constexpr float width() { return kWidth; }
+    static constexpr float height() { return kHeight; }
+    // Shifts everything drawn after it across by dx (logical units), for
+    // sliding a panel in. Reset each frame.
+    void setOffsetX(float dx);
 
     bool init();
     void exit();
@@ -118,6 +124,8 @@ private:
     EGLSurface m_surface = EGL_NO_SURFACE;
     int m_surfaceW = 1280, m_surfaceH = 720;
     float m_scale = 1;
+    float m_offPx = 0;
+    void offsetVerts();
 
     GLuint m_program = 0, m_vao = 0, m_vbo = 0, m_atlasTex = 0;
     GLint m_uScreen = -1;

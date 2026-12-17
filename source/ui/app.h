@@ -221,6 +221,20 @@ private:
     uint64_t m_restoreSince = 0;
     uint32_t m_seenConnections = 0;
     bool m_woke = false;  // set by the applet hook on resume from sleep
+    // The server/channel sidebar: pinned beside the chat, or collapsed.
+    // Collapsed, it comes in as a sheet over the chat
+    // while it has the focus, and goes when a channel is picked.
+    bool sidebarCollapsed() const;
+    bool drawerWanted() const;  // collapsed, and the sidebar has the focus
+    bool sidebarShown() const;  // can be seen and tapped now
+    float chatX() const;        // where the chat starts
+    Rect sidebarButtonRect() const;
+    void toggleSidebar();
+    void drawSidebarButton();
+    // While connecting: shimmering placeholders where the servers, channels
+    // and messages will be.
+    void drawLoading();
+    float m_drawerT = 0;  // the sheet: 0 away .. 1 all the way in
     AppletHookCookie m_appletHook{};
     static void onAppletHook(AppletHookType type, void *param);
     void trackPlace();

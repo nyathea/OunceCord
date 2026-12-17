@@ -505,8 +505,24 @@ const Renderer::Glyph *Renderer::glyph(uint32_t cp, int px)
     return &(m_glyphs[key] = g);
 }
 
+void Renderer::setOffsetX(float dx)
+{
+    flush();
+    m_offPx = dx * m_scale;
+    if (!m_clips.empty())
+        applyClip();  // at the new offset
+}
+
+void Renderer::offsetVerts()
+{
+    if (m_offPx != 0)
+        for (Vertex &v : m_verts)
+            v.x += m_offPx;
+}
+
 void Renderer::beginFrame(Color clear)
 {
+    m_offPx = 0;
     glViewport(0, 0, m_surfaceW, m_surfaceH);
     glDisable(GL_SCISSOR_TEST);
     glClearColor(clear.r / 255.0f, clear.g / 255.0f, clear.b / 255.0f, 1.0f);
@@ -536,6 +552,7 @@ void Renderer::flush()
     }
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+    offsetVerts();
     glBufferData(GL_ARRAY_BUFFER, m_verts.size() * sizeof(Vertex), m_verts.data(), GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)m_verts.size());
     m_verts.clear();
@@ -747,13 +764,14 @@ void Renderer::drawImage(GLuint tex, Rect r, Shape shape, Color tint)
     pushQuad(r.x * s, r.y * s, (r.x + r.w) * s, (r.y + r.h) * s, 0, 0, 1, 1, tint);
     glUseProgram(m_imageProgram);
     glUniform2f(m_uImgScreen, (float)m_surfaceW, (float)m_surfaceH);
-    glUniform4f(m_uImgRect, r.x * s, r.y * s, r.w * s, r.h * s);
+    glUniform4f(m_uImgRect, r.x * s + m_offPx, r.y * s, r.w * s, r.h * s);
     glUniform1i(m_uImgShape, shape == Shape::Circle ? 0 : shape == Shape::Squircle ? 1 : 2);
     glUniform1f(m_uImgRadius, shape == Shape::Rect ? 0.0f : 6.0f * s);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, tex);
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+    offsetVerts();
     glBufferData(GL_ARRAY_BUFFER, m_verts.size() * sizeof(Vertex), m_verts.data(), GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)m_verts.size());
     m_verts.clear();
@@ -767,7 +785,7 @@ void Renderer::drawOutline(Rect r, Shape shape, float radius, float gap, float t
              Color(255, 255, 255));
     glUseProgram(m_outlineProgram);
     glUniform2f(m_uOlScreen, (float)m_surfaceW, (float)m_surfaceH);
-    glUniform4f(m_uOlRect, r.x * s, r.y * s, r.w * s, r.h * s);
+    glUniform4f(m_uOlRect, r.x * s + m_offPx, r.y * s, r.w * s, r.h * s);
     glUniform1i(m_uOlShape, shape == Shape::Circle ? 0 : shape == Shape::Squircle ? 1 : 2);
     float rad = shape == Shape::Rect ? 0.0f : std::min(radius, std::min(r.w, r.h) / 2);
     glUniform1f(m_uOlRadius, rad * s);
@@ -778,6 +796,7 @@ void Renderer::drawOutline(Rect r, Shape shape, float radius, float gap, float t
     glUniform1f(m_uOlPhase, phase);
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+    offsetVerts();
     glBufferData(GL_ARRAY_BUFFER, m_verts.size() * sizeof(Vertex), m_verts.data(), GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)m_verts.size());
     m_verts.clear();
@@ -799,6 +818,7 @@ void Renderer::drawNv12(GLuint y_tex, GLuint uv_tex, Rect r, bool bt709)
     glBindTexture(GL_TEXTURE_2D, y_tex);
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+    offsetVerts();
     glBufferData(GL_ARRAY_BUFFER, m_verts.size() * sizeof(Vertex), m_verts.data(), GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)m_verts.size());
     m_verts.clear();
@@ -817,7 +837,7 @@ void Renderer::applyClip()
     int w = (int)ceilf(r.w * m_scale);
     int h = (int)ceilf(r.h * m_scale);
     // GL's origin is the bottom-left corner.
-    glScissor(x, m_surfaceH - (y + h), w < 0 ? 0 : w, h < 0 ? 0 : h);
+    glScissor(x + (int)lroundf(m_offPx), m_surfaceH - (y + h), w < 0 ? 0 : w, h < 0 ? 0 : h);
 }
 
 void Renderer::pushClip(Rect r)
