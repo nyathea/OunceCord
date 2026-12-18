@@ -569,7 +569,7 @@ bool Attachment::isVideo() const
     std::string ext = filename.substr(dot + 1);
     for (auto &c : ext)
         c = (char)tolower((unsigned char)c);
-    return ext == "mp4" || ext == "mov" || ext == "m4v" || ext == "webm";
+    return ext == "mp4" || ext == "mov" || ext == "m4v" || ext == "webm" || ext == "mkv";
 }
 
 bool Attachment::isImage() const

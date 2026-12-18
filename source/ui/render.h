@@ -58,6 +58,11 @@ public:
     // gap + t outside r (a circle, squircle, or rectangle with corners of
     // radius), shaded from b to a and back around it (a facing `phase`).
     void drawOutline(Rect r, Shape shape, float radius, float gap, float t, Color a, Color b, float phase);
+    // The same band coloured like the Switch 2's cursor: four colours a
+    // quarter turn apart round it (clockwise from the top left corner),
+    // turned by rot (0..1), with a glow fading out over `glow` outside it.
+    void drawWheelOutline(Rect r, Shape shape, float radius, float gap, float t, const Color wheel[4], float rot,
+                          float glow, Color glow_color);
     void fillCircle(float cx, float cy, float radius, Color c);
     void fillTriangle(float x0, float y0, float x1, float y1, float x2, float y2, Color c);
 
@@ -132,7 +137,8 @@ private:
     GLuint m_imageProgram = 0;
     GLuint m_outlineProgram = 0;
     GLint m_uOlScreen = -1, m_uOlRect = -1, m_uOlShape = -1, m_uOlRadius = -1, m_uOlGap = -1, m_uOlThick = -1,
-          m_uOlCa = -1, m_uOlCb = -1, m_uOlPhase = -1;
+          m_uOlCa = -1, m_uOlCb = -1, m_uOlPhase = -1, m_uOlMode = -1, m_uOlWheel = -1, m_uOlRot = -1,
+          m_uOlGlow = -1, m_uOlGlowC = -1;
     GLint m_uImgScreen = -1, m_uImgRect = -1, m_uImgShape = -1, m_uImgRadius = -1;
     GLuint m_whiteTex = 0;
     GLuint m_nv12Program = 0;

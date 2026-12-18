@@ -13,9 +13,11 @@
 
 #include "discord/auth.h"
 #include "discord/client.h"
+#include "discord/emotes.h"
 #include "discord/mentions.h"
 #include "discord/remoteauth.h"
-#include "media/fetch.h"
+#include "media/stream.h"
+#include "media/videocache.h"
 #include "media/player.h"
 #include "settings.h"
 #include "ui/album.h"
@@ -163,7 +165,7 @@ private:
     std::string spoilerKey(const MessageLayout &L, int spoiler) const;
     bool revealSpoilers(size_t layout);  // false if none were hidden
     // A focusable part of the highlighted message, picked with left/right.
-    enum class PartKind { None, Avatar, Reply, Link, Image, Thread, Reaction };
+    enum class PartKind { None, Avatar, More, Link, Image, Thread, Reaction };
     struct Part {
         PartKind kind = PartKind::None;
         size_t index = 0;  // image or chip
@@ -269,8 +271,8 @@ private:
     std::vector<SpoilerHit> m_spoilerHits;                // hidden spoilers drawn this frame
     std::vector<std::pair<Rect, size_t>> m_messageHits;  // visible messages, for taps
     std::vector<std::pair<Rect, size_t>> m_avatarHits;   // avatars drawn this frame
-    Rect m_replyButton{};                                 // on the highlighted/hovered message
-    int m_replyButtonLayout = -1;                         // -1: not shown
+    Rect m_moreButton{};                                  // "...": the highlighted/hovered message's menu
+    int m_moreButtonLayout = -1;                          // -1: not shown
     Part m_selPart;                       // part of the highlighted message with focus
     bool m_composeFocus = false;          // focus is in the text box row
     ComposeItem m_composeSel = ComposeItem::Text;
@@ -361,7 +363,16 @@ private:
     uint64_t m_composeErrorUntil = 0;
 
     // The (X) menu: write a message, attach or remove a screenshot.
-    enum class ComposeAction { Write, Emoji, Attach, Remove, CancelReply };
+    // The menu (X): for the text box, or for a message when m_menuMessage is set.
+    enum class ComposeAction { Write, Emoji, Attach, Clear, Remove, CancelReply, Reply, React, Profile, Thread };
+    Snowflake m_menuMessage = 0;  // the message the menu is for (0: the text box)
+    Rect m_menuAnchor{};          // the message's "..." button: the menu opens from it
+    int menuLayout() const;       // the menu's message in m_layout, or -1
+    void openMessageMenu(size_t layout, Rect anchor);
+    // (A) on a message: reply to it, straight into the keyboard.
+    void replyWithKeyboard(size_t layout);
+    // The emoji picker adds a reaction to this message instead of typing.
+    Snowflake m_reactTo = 0;
     bool m_composeMenuOpen = false;
     int m_composeMenuIndex = 0;
 
@@ -370,6 +381,8 @@ private:
         std::string insert;  // added to the draft: ":name:" for custom emotes, the emoji itself
         std::string image;   // CDN path or Twemoji URL
         std::string name;    // shown under the grid
+        Snowflake emoji_id = 0;  // custom emotes, for reacting
+        bool animated = false;
     };
     struct EmojiSection {
         std::string title;
@@ -389,7 +402,7 @@ private:
     bool m_emojiScrollPending = false;
     Scroller m_emojiScroller;
     std::string m_emojiQuery;
-    void openEmojiPicker();
+    void openEmojiPicker(Snowflake react_to = 0);  // react_to: add a reaction to it
     void buildEmojiSections();  // for the open channel and m_emojiQuery
     void layoutEmojiGrid();
     Rect emojiCardRect() const;
@@ -432,15 +445,19 @@ private:
     bool m_selScrollPending = false;  // scroll it into view on the next draw
     uint64_t m_stickRepeatAt = 0;
 
-    // Full-screen video player: downloads the video, then plays it.
+    // Full-screen video player: plays the video while it downloads.
     bool m_videoOpen = false;
     ImageBlock m_videoBlock;
-    VideoFetch m_videoFetch;
+    VideoCache m_videoCache;  // before the streams: they save into it
+    std::shared_ptr<StreamSource> m_videoStream;
+    // Closed streams whose download thread hasn't ended yet: dropped once it
+    // has, so closing never waits on the network.
+    std::vector<std::shared_ptr<StreamSource>> m_oldStreams;
     VideoPlayer m_player;
     std::string m_videoError;
     void openVideo(const ImageBlock &block);
     void closeVideo();
-    void updateVideo();  // per frame: takes the download, advances the player
+    void updateVideo();  // per frame: advances the player
     void handleVideoInput(u64 down);
     void videoTap(float x, float y);
     Rect videoBarRect() const;   // the seek bar
@@ -498,7 +515,7 @@ private:
     enum class SettingPage { Main, Appearance, Time, Input, Experimental, About };
     enum class SettingRow {
         PageAppearance, PageTime, PageInput, PageExperimental, PageAbout, LogOut,
-        Theme, Clock, Date, Mouse, MouseHand, Touch, QrLogin, Videos,
+        Theme, Clock, Date, Mouse, MouseHand, Touch, QrLogin, Videos, VideoCache, VideoCacheClear,
         Info,  // a line of the About page
     };
     struct SettingItem {
@@ -538,7 +555,7 @@ private:
     void finishLogin(const std::string &token);
     void logOut(const std::string &message);
     // Opens the keyboard on the channel's draft; it doesn't send.
-    void composeMessage();
+    bool composeMessage();  // false if the keyboard was cancelled
     void sendDraft();
     // A USB keyboard types straight into the message box: the first key
     // that types starts it, Enter sends, Esc leaves.
@@ -648,6 +665,10 @@ private:
     // Text with its emoji drawn as Twemoji pictures (fonts have none), cut
     // with "..." to max_w when that's above 0. Returns the width drawn.
     float drawLabel(float x, float y, std::string_view text, float size, Color c, float max_w = 0);
+    // Draws s, a piece of et.text, with its emotes as pictures.
+    float drawEmoteText(float x, float y, const discord::EmoteText &et, std::string_view s, float size, Color c);
+    // The draft as it'll be sent: :name: emotes and emoji ready to draw.
+    discord::EmoteText draftEmotes(std::string_view raw, const Channel *ch);
     void drawAvatar(float cx, float cy, float radius, const std::string &name, Snowflake id,
                     const std::string &icon = {});
 };

@@ -203,6 +203,8 @@ bool App::init()
     if (!m_r.init())
         return false;
     m_images.init();
+    m_videoCache.setLimit((uint64_t)m_settings.video_cache_mb << 20);
+    m_videoCache.init();
     m_saver.start();
     discord::emoji::load(assets::get("emoji/table"));
     m_images.setLocalLoader([this](const std::string &path, std::string &data) {
@@ -708,20 +710,67 @@ void App::logOut(const std::string &message)
     m_loginInfo.clear();
 }
 
-void App::composeMessage()
+bool App::composeMessage()
 {
     if (!m_openChannel)
-        return;
+        return false;
     discord::Client &c = m_client;
     Channel *ch = c.findChannel(m_openChannel);
     if (!ch || !c.canSend(*ch))
-        return;  // during slowmode you can still write; sending waits
+        return false;  // during slowmode you can still write; sending waits
     std::string text = m_drafts[m_openChannel].text;
     const Draft &dr = m_drafts[m_openChannel];
-    std::string header = dr.reply_to ? "Reply to @" + dr.reply_name : "Message " + ch->label();
-    if (!promptText(header.c_str(), "Type a message", text, Kbd::Message))
-        return;  // cancelled: keep the draft as it was
+    std::string header = "Message " + ch->label();
+    std::string guide = dr.reply_to ? "Replying to " + dr.reply_name : "Type a message";
+    if (!promptText(header.c_str(), guide.c_str(), text, Kbd::Message))
+        return false;  // cancelled: keep the draft as it was
     m_drafts[m_openChannel].text = text;
+    return true;
+}
+
+void App::replyWithKeyboard(size_t layout)
+{
+    Draft &d = m_drafts[m_openChannel];
+    const Snowflake prev = d.reply_to;
+    const std::string prev_name = d.reply_name;
+    startReply(layout);
+    if (!replying())
+        return;
+    if (!composeMessage()) {
+        // Cancelled: as it was before (A) was pressed.
+        Draft &d2 = m_drafts[m_openChannel];
+        d2.reply_to = prev;
+        d2.reply_name = prev_name;
+        return;
+    }
+    // Written: the text box has the focus, so (Y) or (A) on Send sends it.
+    clearMessageSelection();
+    m_composeFocus = true;
+    m_composeSel = ComposeItem::Text;
+}
+
+int App::menuLayout() const
+{
+    if (!m_menuMessage)
+        return -1;
+    for (size_t i = 0; i < m_layout.size(); i++)
+        if (m_layout[i].id == m_menuMessage)
+            return (int)i;
+    return -1;
+}
+
+void App::openMessageMenu(size_t layout, Rect anchor)
+{
+    if (layout >= m_layout.size() || !m_layout[layout].id)
+        return;
+    m_menuMessage = m_layout[layout].id;
+    m_menuAnchor = anchor;
+    if (composeActions().empty()) {
+        m_menuMessage = 0;
+        return;
+    }
+    m_composeMenuOpen = true;
+    m_composeMenuIndex = 0;
 }
 
 void App::openLink(const std::string &link)
@@ -793,12 +842,30 @@ std::vector<App::ComposeAction> App::composeActions()
     Channel *ch = m_openChannel ? m_client.findChannel(m_openChannel) : nullptr;
     if (!ch)
         return a;
+    if (m_menuMessage) {
+        int li = menuLayout();
+        if (li < 0)
+            return a;
+        const MessageLayout &L = m_layout[li];
+        const bool can_send = m_client.canSend(*ch);
+        if (L.can_reply && can_send)
+            a.push_back(ComposeAction::Reply);
+        if (L.can_reply)
+            a.push_back(ComposeAction::React);
+        if (L.author_id)
+            a.push_back(ComposeAction::Profile);
+        if (L.thread_id)
+            a.push_back(ComposeAction::Thread);
+        return a;
+    }
     if (!m_client.canSend(*ch))
         return a;
     a.push_back(ComposeAction::Write);
     a.push_back(ComposeAction::Emoji);
     a.push_back(ComposeAction::Attach);
     Draft *d = currentDraft();
+    if (d && !d->text.empty())
+        a.push_back(ComposeAction::Clear);
     if (d && d->has_image)
         a.push_back(ComposeAction::Remove);
     if (d && d->reply_to)
@@ -812,11 +879,24 @@ Rect App::composeMenuRect(size_t count) const
     if (replying())
         in.y -= kReplyBarH;
     float h = count * 44.0f + 12;
+    if (m_menuMessage) {
+        // On the right, grown out of the message's "..." button: its top
+        // right corner on the button's (or, near the bottom, its bottom
+        // right corner), kept between the header and the text box.
+        const float w = 260, top = kHeaderH + 8, bottom = in.y - 8;
+        const Rect &a = m_menuAnchor;
+        float x = a.x + a.w - w;
+        float y = a.y + h > bottom ? a.y + a.h - h : a.y;
+        x = std::clamp(x, chatX() + 8, Renderer::width() - w - 8);
+        y = std::clamp(y, top, std::max(top, bottom - h));
+        return {x, y, w, h};
+    }
     return {in.x, in.y - 8 - h, 340, h};
 }
 
 void App::openComposeMenu()
 {
+    m_menuMessage = 0;  // the text box's menu
     if (!m_openChannel || composeActions().empty())
         return;
     m_composeMenuOpen = true;
@@ -905,9 +985,21 @@ Rect App::emojiButtonRect() const
 
 Rect App::emojiCardRect() const
 {
-    float x = chatX() + 16, w = Renderer::width() - x - 16;
-    float bottom = inputBoxRect().y - 8 - (replying() ? kReplyBarH : 0);
-    return {x, 56, w, bottom - 56};
+    // A popup like Discord's: about eight emoji across. For the text box it
+    // sits on the right above it, by the emoji button; for a reaction, by
+    // the message's "..." button (under it, or over it near the bottom).
+    const float top = 56, bottom = inputBoxRect().y - 8 - (replying() ? kReplyBarH : 0);
+    const float right = Renderer::width() - 16;
+    const float w = std::min(440.0f, right - (chatX() + 16)), h = std::min(470.0f, bottom - top);
+    float x = right - w, y = bottom - h;
+    if (m_reactTo) {
+        const Rect &a = m_menuAnchor;
+        x = a.x + a.w - w;
+        y = a.y + a.h + 6 + h <= bottom ? a.y + a.h + 6 : a.y - 6 - h;
+    }
+    x = std::clamp(x, chatX() + 16, right - w);
+    y = std::clamp(y, top, std::max(top, bottom - h));
+    return {x, y, w, h};
 }
 
 Rect App::emojiGridRect() const
@@ -955,7 +1047,7 @@ void App::buildEmojiSections()
             discord::Emote em;
             em.id = e.id;
             em.name = e.name;  // a still picture, even for animated ones
-            sec.items.push_back({":" + e.name + ":", discord::emotePath(em, 64), ":" + e.name + ":"});
+            sec.items.push_back({":" + e.name + ":", discord::emotePath(em, 64), ":" + e.name + ":", e.id, e.animated});
         }
         if (!sec.items.empty())
             m_emojiSections.push_back(std::move(sec));
@@ -1010,11 +1102,12 @@ void App::layoutEmojiGrid()
     m_emojiIndex = std::clamp(m_emojiIndex, 0, std::max(0, (int)m_emojiCells.size() - 1));
 }
 
-void App::openEmojiPicker()
+void App::openEmojiPicker(Snowflake react_to)
 {
     Channel *ch = m_openChannel ? m_client.findChannel(m_openChannel) : nullptr;
-    if (!ch || !m_client.canSend(*ch))
+    if (!ch || (!react_to && !m_client.canSend(*ch)))
         return;
+    m_reactTo = react_to;
     m_composeMenuOpen = false;
     m_emojiOpen = true;
     m_emojiQuery.clear();
@@ -1029,6 +1122,27 @@ void App::emojiInsert(int index)
     if (index < 0 || (size_t)index >= m_emojiCells.size() || !m_openChannel)
         return;
     const EmojiCell &c = m_emojiCells[index];
+    if (m_reactTo) {
+        // A reaction: added once (picking one that's already yours does
+        // nothing), and the picker closes.
+        const EmojiItem &it = m_emojiSections[c.section].items[c.item];
+        Reaction r;
+        r.emoji_id = it.emoji_id;
+        r.emoji_name = it.emoji_id ? it.insert.substr(1, it.insert.size() - 2) : it.insert;
+        r.animated = it.animated;
+        bool mine = false;
+        for (const MessageLayout &L : m_layout)
+            if (L.id == m_reactTo)
+                for (const auto &chip : L.chips)
+                    if (chip.reaction.me && chip.reaction.emoji_id == r.emoji_id &&
+                        (r.emoji_id || chip.reaction.emoji_name == r.emoji_name))
+                        mine = true;
+        if (!mine)
+            m_client.toggleReaction(m_openChannel, m_reactTo, r);
+        m_emojiOpen = false;
+        m_reactTo = 0;
+        return;
+    }
     std::string &text = m_drafts[m_openChannel].text;
     // Custom emotes go in as :name: (turned into the emote when sent) with
     // a space so the next one doesn't run into it.
@@ -1079,7 +1193,7 @@ void App::handleEmojiInput(u64 down)
         m_emojiOpen = false;
         return;
     }
-    if (down & HidNpadButton_Y) {
+    if ((down & HidNpadButton_Y) && !m_reactTo) {
         m_emojiOpen = false;
         sendDraft();
         return;
@@ -1140,9 +1254,9 @@ void App::drawEmojiPicker()
     // Top: title and the search.
     {
         Renderer::Bold b(m_r);
-        m_r.drawText(c.x + 16, c.y + 15, "Emoji", 18, col::bright);
+        m_r.drawText(c.x + 16, c.y + 15, m_reactTo ? "React" : "Emoji", 18, col::bright);
     }
-    Rect search{c.x + 100, c.y + 10, c.w - 116, 32};
+    Rect search{c.x + 90, c.y + 10, c.w - 104, 32};
     m_r.fillRoundRect(search, 6, col::bg_panel);
     std::string q = m_emojiQuery.empty() ? (m_mouseMode || m_touching ? "Search" : "(X) Search") : m_emojiQuery;
     m_r.drawText(search.x + 12, search.y + 7, m_r.ellipsize(q, 15, search.w - 24), 15,
@@ -1209,27 +1323,27 @@ void App::drawEmojiPicker()
         if (GLuint tex = m_images.get(it.image))
             m_r.drawImage(tex, {f.x + 16, f.y + 9, 28, 28}, Shape::Rect);
         Renderer::Bold b(m_r);
-        drawLabel(f.x + 52, f.y + 13, it.name, 15, col::text, f.w / 2 - 60);
+        drawLabel(f.x + 52, f.y + 13, it.name, 15, col::text, f.w - 68);
+    } else {
+        // The controls are in the hints bar; with touch or the mouse, just this.
+        const char *hint = m_reactTo ? "Tap to react, outside to close" : "Tap to add, outside to close";
+        m_r.drawText(f.x + f.w / 2 - m_r.measureText(hint, 13) / 2, f.y + 15, hint, 13, col::faint);
     }
-    const char *hint = m_mouseMode || m_touching ? "Tap to add   Tap outside to close"
-                                                 : "(A) Add   (L/R) Section   (X) Search   (Y) Send   (B) Done";
-    m_r.drawText(f.x + f.w - 16 - m_r.measureText(hint, 13), f.y + 15, hint, 13, col::faint);
 }
 
 // --- Focus within messages and the text box row ------------------------------
 
 std::vector<App::Part> App::messageParts(size_t li) const
 {
-    // In reading order: avatar, Reply (top right), images, reactions.
+    // In reading order: avatar, links, images, thread, reactions.
     std::vector<Part> parts;
     if (li >= m_layout.size())
         return parts;
     const MessageLayout &L = m_layout[li];
     if (L.show_header)
         parts.push_back({PartKind::Avatar});
-    Channel *ch = m_openChannel ? const_cast<discord::Client &>(m_client).findChannel(m_openChannel) : nullptr;
-    if (L.can_reply && ch && const_cast<discord::Client &>(m_client).canSend(*ch))
-        parts.push_back({PartKind::Reply});
+    if (L.id && L.can_reply)
+        parts.push_back({PartKind::More});  // the "..." button: the message's menu
     for (size_t i = 0; i < L.links.size(); i++)
         parts.push_back({PartKind::Link, i});
     for (size_t i = 0; i < L.images.size(); i++)
@@ -1278,7 +1392,7 @@ std::vector<App::NavSpot> App::messageSpots(size_t li) const
     if (li >= m_layout.size())
         return spots;
     const MessageLayout &L = m_layout[li];
-    const float vx = chatX(), vw = Renderer::width() - vx, tx = vx + kMsgTextX;
+    const float vx = chatX(), tx = vx + kMsgTextX;
     auto add = [&](Part p, float x, int row) {
         NavSpot n;
         n.part = p;
@@ -1286,13 +1400,13 @@ std::vector<App::NavSpot> App::messageSpots(size_t li) const
         n.row = row;
         spots.push_back(n);
     };
-    // The top row: avatar, the message itself, Reply (top right).
+    // The top row: avatar, the message itself, then its "..." button on
+    // the right.
     if (L.show_header)
         add({PartKind::Avatar}, vx + kMsgAvatarX, 0);
     add({}, tx + 100, 0);
-    Channel *ch = m_openChannel ? const_cast<discord::Client &>(m_client).findChannel(m_openChannel) : nullptr;
-    if (L.can_reply && ch && const_cast<discord::Client &>(m_client).canSend(*ch))
-        add({PartKind::Reply}, vx + vw - 60, 0);
+    if (L.id && L.can_reply)
+        add({PartKind::More}, Renderer::width() - 34, 0);
     // Then links (a row per line of text they're on), pictures (one per
     // row), the thread box and the reaction rows.
     int row = 1;
@@ -1526,16 +1640,13 @@ void App::activatePart()
     const MessageLayout &L = m_layout[sel];
     switch (m_selPart.kind) {
     case PartKind::Avatar: openProfile((size_t)sel); break;
-    case PartKind::Reply:
-        // Like clicking Reply on Discord: the text box gets focus, so (A)
-        // writes the reply.
-        startReply((size_t)sel);
-        if (replying()) {
-            clearMessageSelection();
-            m_composeFocus = true;
-            m_composeSel = ComposeItem::Text;
-        }
+    case PartKind::More: {
+        Rect anchor{Renderer::width() - 36 - 16, kHeaderH + 8, 36, 26};
+        if (m_moreButtonLayout == sel)
+            anchor = m_moreButton;
+        openMessageMenu((size_t)sel, anchor);
         break;
+    }
     case PartKind::Image:
         if (m_selPart.index < L.images.size()) {
             const ImageBlock &img = L.images[m_selPart.index];
@@ -1634,6 +1745,24 @@ void App::drawFocusShape(Rect r, Shape shape, float radius)
     // Like the console's own cursor: an outline a few pixels outside the
     // shape, following it exactly, in a cyan-to-blue gradient whose bright
     // side travels round, gently pulsing.
+    if (SystemInfo::get().platform == "Ounce") {
+        // Switch 2: its own cursor (as sphaira draws it, after Ultrahand):
+        // blue, ice, periwinkle and pink a quarter turn apart, the wheel
+        // turning clockwise once every 6 s, ice and pink pulsing between a
+        // bright and a deep value four times a turn. The same on light and
+        // dark themes.
+        const double t = (double)(m_frameTime % 6000) / 6000.0;
+        const float ice = (float)((std::cos(2 * M_PI * (4 * t)) + 1) * 0.5);
+        const float pink = (float)((std::cos(2 * M_PI * (4 * t - 0.2)) + 1) * 0.5);
+        auto mix = [](Color a, Color b, float f) {
+            return Color((uint8_t)(a.r + (b.r - a.r) * f), (uint8_t)(a.g + (b.g - a.g) * f),
+                         (uint8_t)(a.b + (b.b - a.b) * f));
+        };
+        const Color wheel[4] = {Color::hex(0x0066ff), mix(Color::hex(0xeeffff), Color::hex(0xaaeeff), ice),
+                                Color::hex(0x8877ff), mix(Color::hex(0xffdddd), Color::hex(0xffbbbb), pink)};
+        m_r.drawWheelOutline(r, shape, radius, 1, 3, wheel, (float)t, 0, Color(0, 0, 0, 0));  // no glow
+        return;
+    }
     const float gap = 2, thick = 3;
     float secs = (float)(m_frameTime % 600000) / 1000.0f;
     float phase = secs * 2.4f;                        // about one turn every 2.6 s
@@ -1847,11 +1976,14 @@ void App::drawProfile()
                     break;
                 at = nl + 1;
             }
-            bio = discord::emotesAsText(discord::resolveMentions(bio, mentionLookup(nullptr), false).text);
-            auto lines = m_r.wrapText(bio, 14, pw);
+            // Emotes and emoji as pictures, wrapped with the text.
+            discord::EmoteText et = discord::extractEmotes(
+                discord::resolveMentions(bio, mentionLookup(nullptr), false).text, Renderer::kInlineFirst,
+                Renderer::kInlineLast);
+            auto lines = m_r.wrapText(et.text, 14, pw);
             for (const auto &line : lines) {
                 if (draw)
-                    m_r.drawText(px, y, line, 14, col::text);
+                    drawEmoteText(px, y, et, line, 14, col::text);
                 y += m_r.lineHeight(14);
             }
         }
@@ -1864,7 +1996,13 @@ void App::drawProfile()
                 float w = m_r.drawText(px, y, "Discord  ", 14, col::muted);
                 w += m_r.drawText(px + w, y, since, 14, col::text);
                 if (!joined.empty()) {
-                    w += m_r.drawText(px + w, y, "     This server  ", 14, col::muted);
+                    // The server's name, cut short to leave room for the date.
+                    const Guild *jg = m_profile.guild ? m_client.findGuild(m_profile.guild) : nullptr;
+                    std::string server = jg && !jg->name.empty() ? jg->name : "This server";
+                    w += m_r.measureText("     ", 14);
+                    float room = pw - w - m_r.measureText("  " + joined, 14);
+                    w += drawLabel(px + w, y, server, 14, col::muted, std::max(40.0f, room));
+                    w += m_r.measureText("  ", 14);
                     m_r.drawText(px + w, y, joined, 14, col::text);
                 }
             }
@@ -1961,12 +2099,36 @@ void App::drawProfile()
 void App::composeMenuChoose(ComposeAction a)
 {
     m_composeMenuOpen = false;
+    const int li = menuLayout();
+    m_menuMessage = 0;
     switch (a) {
+    case ComposeAction::Reply:
+        if (li >= 0)
+            replyWithKeyboard((size_t)li);
+        break;
+    case ComposeAction::React:
+        if (li >= 0)
+            openEmojiPicker(m_layout[li].id);
+        break;
+    case ComposeAction::Profile:
+        if (li >= 0)
+            openProfile((size_t)li);
+        break;
+    case ComposeAction::Thread:
+        if (li >= 0)
+            openThread(m_layout[li].thread_id, m_openChannel, m_layout[li].thread_name);
+        break;
     case ComposeAction::CancelReply:
         if (Draft *d = currentDraft())
             d->reply_to = 0;
         break;
     case ComposeAction::Write: composeMessage(); break;
+    case ComposeAction::Clear:
+        if (Draft *d = currentDraft()) {
+            d->text.clear();
+            m_caret = 0;
+        }
+        break;
     case ComposeAction::Emoji: openEmojiPicker(); break;
     case ComposeAction::Attach: openPicker(); break;
     case ComposeAction::Remove:
@@ -2007,7 +2169,7 @@ void App::drawComposeMenu()
         Rect it{r.x + 6, r.y + 6 + i * 44.0f, r.w - 12, 44};
         ComposeAction a = actions[i];
         bool focus = m_mouseMode ? hovering(it) : (int)i == m_composeMenuIndex;
-        bool danger = a == ComposeAction::Remove || a == ComposeAction::CancelReply;
+        bool danger = a == ComposeAction::Remove || a == ComposeAction::CancelReply || a == ComposeAction::Clear;
         bool filled = focus && m_mouseMode;  // the controller's focus is the outline
         if (filled)
             m_r.fillRoundRect(it, 6, danger ? col::danger : col::accent);
@@ -2024,6 +2186,11 @@ void App::drawComposeMenu()
             break;
         case ComposeAction::Remove: label = d && d->has_image && d->image.video ? "Remove video" : "Remove picture"; break;
         case ComposeAction::CancelReply: label = "Cancel reply"; break;
+        case ComposeAction::Clear: label = "Clear text"; break;
+        case ComposeAction::Reply: label = "Reply"; break;
+        case ComposeAction::React: label = "Add reaction"; break;
+        case ComposeAction::Profile: label = "View profile"; break;
+        case ComposeAction::Thread: label = "Open thread"; break;
         }
         Color fg = filled ? col::on_accent : danger ? col::danger : col::text;
         m_r.drawText(it.x + 14, it.y + 12, m_r.ellipsize(label, 16, it.w - 28), 16, fg);
@@ -2820,10 +2987,11 @@ void App::activate()
         else if (revealSpoilers((size_t)sel)) {
             // The first press shows the message's spoilers.
         }
+        else if (Channel *here = m_client.findChannel(m_openChannel);
+                 m_layout[sel].can_reply && here && m_client.canSend(*here))
+            replyWithKeyboard((size_t)sel);
         else if (!m_layout[sel].images.empty())
             openViewer((size_t)sel, 0);
-        else
-            composeMessage();
     } else if (!m_imageHits.empty()) {
         // The newest picture on screen.
         const ImageHit &h = m_imageHits.back();
@@ -3026,9 +3194,9 @@ void App::tapAt(float x, float y)
                 d->reply_to = 0;
             return;
         }
-        if (m_replyButtonLayout >= 0 && m_replyButton.contains(x, y)) {
+        if (m_moreButtonLayout >= 0 && m_moreButton.contains(x, y)) {
             m_pane = Pane::Messages;
-            startReply((size_t)m_replyButtonLayout);
+            openMessageMenu((size_t)m_moreButtonLayout, m_moreButton);
             return;
         }
         for (const ReactionHit &h : m_reactionHits)
@@ -3906,8 +4074,23 @@ void App::handleInput()
         activate();
     if (down & HidNpadButton_B)
         back();
-    if (down & HidNpadButton_X && m_pane != Pane::Guilds)
-        openComposeMenu();
+    if (down & HidNpadButton_X && m_pane != Pane::Guilds) {
+        int sel = selectedIndex();
+        if (m_pane == Pane::Messages && !m_composeFocus && sel >= 0) {
+            // Out of its "..." button (drawn on the highlighted message), or
+            // where that button would be.
+            Rect anchor{Renderer::width() - 36 - 16, kHeaderH + 8, 36, 26};
+            if (m_moreButtonLayout == sel)
+                anchor = m_moreButton;
+            else
+                for (const auto &mh : m_messageHits)
+                    if (mh.second == (size_t)sel)
+                        anchor = {mh.first.x + mh.first.w - 36 - 16, mh.first.y + 4, 36, 26};
+            openMessageMenu((size_t)sel, anchor);
+        } else {
+            openComposeMenu();
+        }
+    }
     if (down & HidNpadButton_Y && m_openChannel)
         sendDraft();
     // L/R jump between servers from anywhere.
@@ -4258,7 +4441,20 @@ float App::drawLabel(float x, float y, std::string_view text, float size, Color 
     if (plain)
         return m_r.drawText(x, y, max_w > 0 ? m_r.ellipsize(text, size, max_w) : std::string(text), size, c);
     discord::EmoteText et = discord::extractEmotes(text, Renderer::kInlineFirst, Renderer::kInlineLast);
-    std::string s = max_w > 0 ? m_r.ellipsize(et.text, size, max_w) : std::move(et.text);
+    std::string s = max_w > 0 ? m_r.ellipsize(et.text, size, max_w) : et.text;
+    return drawEmoteText(x, y, et, s, size, c);
+}
+
+discord::EmoteText App::draftEmotes(std::string_view raw, const Channel *ch)
+{
+    // Only text with a ':' can hold a shortcode to look up.
+    std::string conv = ch && raw.find(':') != std::string_view::npos ? convertShortcodes(std::string(raw), *ch)
+                                                                      : std::string(raw);
+    return discord::extractEmotes(conv, Renderer::kInlineFirst, Renderer::kInlineLast);
+}
+
+float App::drawEmoteText(float x, float y, const discord::EmoteText &et, std::string_view s, float size, Color c)
+{
     float w = m_r.drawText(x, y, s, size, c);
     if (et.emotes.empty())
         return w;
@@ -4769,6 +4965,19 @@ void App::drawStatusMenu()
 // --- Settings ----------------------------------------------------------------
 
 constexpr float kSettingsW = 640, kSettingsRowH = 52, kSettingsHeadH = 34;
+// Choices for the video cache, in MB (0: off).
+constexpr int kVideoCacheSizes[] = {0, 256, 512, 1024, 2048, 4096};
+constexpr int kVideoCacheSizeCount = (int)(sizeof(kVideoCacheSizes) / sizeof(kVideoCacheSizes[0]));
+
+static std::string sizeText(uint64_t bytes)
+{
+    if (bytes >= (1ull << 30)) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.1f GB", bytes / (double)(1ull << 30));
+        return buf;
+    }
+    return std::to_string((bytes + (1 << 19)) >> 20) + " MB";
+}
 
 Rect App::settingsCardRect() const
 {
@@ -4819,6 +5028,10 @@ std::vector<App::SettingItem> App::settingItems() const
     case SettingPage::Experimental:
         row(SettingRow::QrLogin, 72);
         row(SettingRow::Videos, 72);
+        if (m_settings.videos) {
+            row(SettingRow::VideoCache, 60);
+            row(SettingRow::VideoCacheClear, 60);
+        }
         break;
     case SettingPage::About:
         for (int i = 0; i < aboutRows(); i++)
@@ -4883,6 +5096,7 @@ void App::applySettings()
             if (d.has_image && d.image.video)
                 d.has_image = false;
     }
+    m_videoCache.setLimit((uint64_t)m_settings.video_cache_mb << 20);
     if (!m_settings.save())
         toast("Couldn't save settings to the SD card.", false);
 }
@@ -4891,7 +5105,7 @@ void App::changeSetting(SettingRow row, int dir)
 {
     // Left/right (dir) only steps through choices (theme, date format);
     // switches and pages take A or a tap.
-    bool picker = row == SettingRow::Theme || row == SettingRow::Date;
+    bool picker = row == SettingRow::Theme || row == SettingRow::Date || row == SettingRow::VideoCache;
     if (dir && !picker)
         return;
     switch (row) {
@@ -4921,6 +5135,20 @@ void App::changeSetting(SettingRow row, int dir)
     case SettingRow::Touch: m_settings.touch = !m_settings.touch; break;
     case SettingRow::QrLogin: m_settings.qr_login = !m_settings.qr_login; break;
     case SettingRow::Videos: m_settings.videos = !m_settings.videos; break;
+    case SettingRow::VideoCache: {
+        int i = 0;
+        while (i < kVideoCacheSizeCount - 1 && kVideoCacheSizes[i] < m_settings.video_cache_mb)
+            i++;
+        i = ((i + (dir ? dir : 1)) % kVideoCacheSizeCount + kVideoCacheSizeCount) % kVideoCacheSizeCount;
+        m_settings.video_cache_mb = kVideoCacheSizes[i];
+        break;
+    }
+    case SettingRow::VideoCacheClear: {
+        uint64_t freed = m_videoCache.clear();
+        toast(freed ? "Cleared " + sizeText(freed) + " of saved videos." : std::string("No saved videos to clear."),
+              true);
+        return;
+    }
     case SettingRow::LogOut:
         if (m_frameTime < m_logoutArmedUntil) {
             // Ends the session on Discord's side too, so the token is useless.
@@ -5085,7 +5313,7 @@ void App::drawSettings()
 
         const char *label = "", *icon = nullptr;
         std::string desc, value;
-        enum { Toggle, Picker, Page } kind = Toggle;
+        enum { Toggle, Picker, Page, Action } kind = Toggle;
         bool on = false;
         switch (it.row) {
         case SettingRow::PageAppearance:
@@ -5148,6 +5376,20 @@ void App::drawSettings()
             desc = "Play videos in chat and send clips from the album. Not well tested yet; it may crash.";
             on = m_settings.videos;
             break;
+        case SettingRow::VideoCache:
+            label = "Saved videos", kind = Picker;
+            value = m_settings.video_cache_mb ? sizeText((uint64_t)m_settings.video_cache_mb << 20) : "Off";
+            desc = m_settings.video_cache_mb ? "Videos you play are kept on the SD card; the oldest go first."
+                                             : "Videos are downloaded every time they're played.";
+            break;
+        case SettingRow::VideoCacheClear: {
+            label = "Clear saved videos", kind = Action;
+            size_t n = m_videoCache.count();
+            desc = n ? std::to_string(n) + (n == 1 ? " video, " : " videos, ") + sizeText(m_videoCache.totalBytes()) +
+                           " on the SD card."
+                     : "No videos saved.";
+            break;
+        }
         default: break;
         }
         float lx = r.x + 18;
@@ -5156,7 +5398,7 @@ void App::drawSettings()
             drawIcon(icon, {lx, cy - 12, 24, 24}, focus ? col::bright : col::text);
             lx += 40;
         }
-        float right_w = kind == Page ? 40 : kind == Toggle ? 80 : 30 + m_r.measureText(value, 16) + 30;
+        float right_w = kind == Page ? 40 : kind == Toggle ? 80 : kind == Action ? 100 : 30 + m_r.measureText(value, 16) + 30;
         float ty = desc.empty() ? r.y + r.h / 2 - 11 : r.y + (kind == Page ? 10 : 8);
         m_r.drawText(lx, ty, label, 17, col::text);
         if (!desc.empty()) {
@@ -5171,6 +5413,12 @@ void App::drawSettings()
         float rx = r.x + r.w - 18, mid = r.y + r.h / 2;
         if (kind == Page) {
             drawIcon("arrow/forward", {rx - 20, mid - 10, 20, 20}, focus ? col::text : col::faint);
+        } else if (kind == Action) {
+            const char *t = "Clear";
+            float tw = m_r.measureText(t, 15);
+            Rect b{rx - tw - 28, mid - 16, tw + 28, 32};
+            m_r.fillRoundRect(b, 8, focus ? col::danger : col::bg_card);
+            m_r.drawText(b.x + 14, b.y + 7, t, 15, focus ? col::on_accent : col::danger);
         } else if (kind == Toggle) {
             Rect sw{rx - 44, mid - 12, 44, 24};
             m_r.fillRoundRect(sw, 12, on ? col::online : col::faint);
@@ -5192,7 +5440,7 @@ void App::drawSettings()
         hints = "Click a setting to change it";
     } else {
         SettingRow fr = items[m_settingsIndex].row;
-        bool picker = fr == SettingRow::Theme || fr == SettingRow::Date;
+        bool picker = fr == SettingRow::Theme || fr == SettingRow::Date || fr == SettingRow::VideoCache;
         hints = std::string("(Up/Down) Choose   ") +
                 (fr == SettingRow::Info ? "" : picker ? "(A / Left/Right) Change   " : "(A) Select   ") +
                 (m_settingsPage == SettingPage::Main ? "(B or -) Close" : "(B) Back   (-) Close");
@@ -5802,7 +6050,7 @@ void App::drawMessages(Rect area)
     m_avatarHits.clear();
     m_spoilerHits.clear();
     m_linkHits.clear();
-    m_replyButtonLayout = -1;
+    m_moreButtonLayout = -1;
     m_threadHits.clear();
     if (inForum()) {
         m_forumHits.clear();
@@ -5905,7 +6153,6 @@ void App::drawMessages(Rect area)
     }
     const float lh = m_r.lineHeight(kTextSize);
     const float tx = view.x + kMsgTextX;
-    const bool can_reply_here = m_client.canSend(*ch);
     for (size_t li = 0; li < m_layout.size(); li++) {
         const MessageLayout &L = m_layout[li];
         if (y + L.height < view.y || y > view.y + view.h) {
@@ -6099,22 +6346,24 @@ void App::drawMessages(Rect area)
                 m_reactionHits.push_back({{r.x, top, r.w, bottom - top}, li, ci});
             }
         }
-        // Reply button on the highlighted or hovered message.
-        if (L.can_reply && can_reply_here && ((int)li == sel || hovered)) {
-            const char *label = "Reply";
-            float bw = m_r.measureText(label, 13) + 24 + 20;
-            Rect b{view.x + view.w - bw - 16, std::max(msg_top + 4, view.y + 4), bw, 26};
-            if (b.y + b.h <= view.y + view.h) {
-                bool focused = partFocused(li, PartKind::Reply);
-                bool on = hovering(b) && !focused;  // the controller's focus is the outline
+        // A "..." button for the message's menu, on the hovered message or
+        // the one picked by tapping (the controller uses (X) instead).
+        if (L.id && L.can_reply && ((int)li == sel || hovered) && (m_mouseMode || m_touching || m_selActive)) {
+            Rect b{view.x + view.w - 36 - 16, std::max(msg_top + 4, view.y + 4), 36, 26};
+            // Hidden while its menu is open: the menu grows out of it.
+            const bool menu_open = m_composeMenuOpen && m_menuMessage == L.id;
+            if (b.y + b.h <= view.y + view.h && !menu_open) {
+                bool on = hovering(b) && !partFocused(li, PartKind::More);  // the controller's focus is the ring
+                if (partFocused(li, PartKind::More))
+                    drawFocusRing({b.x - 1, b.y - 1, b.w + 2, b.h + 2}, 7);
                 m_r.fillRoundRect({b.x - 1, b.y - 1, b.w + 2, b.h + 2}, 7, on ? col::bright : col::bg_guilds);
                 m_r.fillRoundRect(b, 6, on ? col::accent : col::bg_panel);
-                drawIcon("reply", {b.x + 10, b.y + 5, 16, 16}, on ? col::on_accent : focused ? col::bright : col::muted);
-                m_r.drawText(b.x + 32, b.y + 5, label, 13, on ? col::on_accent : focused ? col::bright : col::text);
-                if (focused)
-                    drawFocusRing({b.x - 1, b.y - 1, b.w + 2, b.h + 2}, 7);
-                m_replyButton = b;
-                m_replyButtonLayout = (int)li;
+                for (int d = -1; d <= 1; d++)
+                    m_r.fillCircle(b.x + b.w / 2 + d * 8, b.y + b.h / 2, 2.2f, on ? col::on_accent : col::text);
+            }
+            if (b.y + b.h <= view.y + view.h) {
+                m_moreButton = b;
+                m_moreButtonLayout = (int)li;
             }
         }
         // The highlighted message itself has the controller's focus: the
@@ -6163,8 +6412,9 @@ void App::drawMessages(Rect area)
         drawFocusRing(input, 8);
     uint64_t cooldown = can_send ? m_client.sendCooldownMs(*ch) : 0;
     Draft *dr = currentDraft();
-    // Emoji show as :name: (the font has no emoji).
-    std::string draft = dr ? discord::emotesAsText(dr->text) : std::string();
+    // Emotes and emoji show as pictures, as they'll be sent.
+    discord::EmoteText draft_et = draftEmotes(dr ? std::string_view(dr->text) : std::string_view(), ch);
+    std::string draft = draft_et.text;
     for (auto &c : draft)
         if (c == '\n')
             c = ' ';
@@ -6209,7 +6459,7 @@ void App::drawMessages(Rect area)
         struct Line { size_t start, end; };
         std::vector<Line> lines;
         auto width = [&](size_t a, size_t b) {
-            return m_r.measureText(discord::emotesAsText(text.substr(a, b - a)), 16);
+            return m_r.measureText(draftEmotes(std::string_view(text).substr(a, b - a), ch).text, 16);
         };
         for (size_t p = 0; p <= text.size();) {
             size_t nl = text.find('\n', p);
@@ -6257,7 +6507,8 @@ void App::drawMessages(Rect area)
         float ty = input.y + 10;
         for (size_t i = first; i < lines.size() && i < first + visible; i++, ty += lh) {
             const Line &L = lines[i];
-            m_r.drawText(text_x, ty, discord::emotesAsText(text.substr(L.start, L.end - L.start)), 16, col::text);
+            discord::EmoteText et = draftEmotes(std::string_view(text).substr(L.start, L.end - L.start), ch);
+            drawEmoteText(text_x, ty, et, et.text, 16, col::text);
             if (i == caret_line && ((m_frameTime - m_caretMovedAt) % 1060) < 530) {
                 float cx = text_x + width(L.start, m_caret);
                 m_r.fillRect({cx, ty + 1, 2, 19}, col::bright);
@@ -6276,7 +6527,7 @@ void App::drawMessages(Rect area)
             }
             shown = "..." + shown.substr(cut);
         }
-        m_r.drawText(text_x, input.y + input.h - 30, shown, 16, can_send ? col::text : col::faint);
+        drawEmoteText(text_x, input.y + input.h - 30, draft_et, shown, 16, can_send ? col::text : col::faint);
     } else {
         std::string placeholder = !can_send          ? "You can't send messages here."
                                   : has_draft      ? (m_mouseMode ? "Add a message" : "(X) Add a message")
@@ -6354,36 +6605,56 @@ void App::openVideo(const ImageBlock &block)
     m_videoError.clear();
     m_videoOpen = true;
     m_revealed.insert(block.source);
-    if (block.video_size > VideoFetch::kMaxBytes) {
-        m_videoError = "That video is too big to play here.";
+    if (block.video_size > StreamSource::kMaxBytes) {
+        m_videoError = "That video is too big to play here (" + std::to_string(block.video_size >> 20) + " MB).";
         return;
     }
+    // In a voice call the call has the speaker: play without sound.
+    const bool sound = !m_client.inVoice();
+    std::string error;
+    // Played before: straight from the SD card.
+    std::string cached = m_videoCache.acquire(block.video);
+    if (!cached.empty()) {
+        auto file = std::make_shared<FileSource>();
+        if (file->open(cached)) {
+            logf("app: playing %s from the cache", block.name.c_str());
+            if (!m_player.open(file, error, sound))
+                m_videoError = error.empty() ? "Couldn't play the video." : error;
+            return;
+        }
+        m_videoCache.release();
+    }
     logf("app: playing %s (%llu bytes)", block.name.c_str(), (unsigned long long)block.video_size);
-    m_videoFetch.start(block.video);
+    m_videoStream = std::make_shared<StreamSource>();
+    VideoCache *cache = &m_videoCache;
+    std::string url = block.video;
+    m_videoStream->onComplete([cache, url](const std::string &data) { cache->store(url, data); });
+    m_videoStream->start(block.video);
+    if (!m_player.open(m_videoStream, error, sound))
+        m_videoError = error.empty() ? "Couldn't play the video." : error;
 }
 
 void App::closeVideo()
 {
-    m_videoFetch.cancel();
     m_player.close();
+    m_videoCache.release();
+    if (m_videoStream) {
+        m_videoStream->abort();
+        m_oldStreams.push_back(std::move(m_videoStream));
+    }
     m_videoOpen = false;
 }
 
 void App::updateVideo()
 {
+    for (size_t i = 0; i < m_oldStreams.size();) {
+        if (m_oldStreams[i]->finished() && m_oldStreams[i].use_count() == 1)
+            m_oldStreams.erase(m_oldStreams.begin() + (ptrdiff_t)i);
+        else
+            i++;
+    }
     if (!m_videoOpen)
         return;
-    std::string data, error;
-    if (m_videoFetch.take(data, error)) {
-        logf("app: video downloaded (%zu bytes), opening", data.size());
-        // In a voice call the call has the speaker: play without sound.
-        if (error.empty() && !m_player.open(std::make_shared<MemorySource>(std::move(data)), error, !m_client.inVoice()) &&
-            error.empty())
-            error = "Couldn't play the video.";
-        m_videoError = error;
-        if (!error.empty())
-            logf("app: video: %s", error.c_str());
-    }
     if (m_client.inVoice() && m_player.hasSound()) {
         // Joined a call while a video plays with sound: both can't use audout.
         closeVideo();
@@ -6490,9 +6761,18 @@ void App::drawVideo()
     std::string status;
     if (!m_videoError.empty())
         status = m_videoError;
-    else if (!m_player.isOpen())
-        status = b.video_size ? "Downloading video (" + std::to_string((b.video_size + 524288) / 1048576) + " MB)..."
-                              : "Downloading video...";
+    else if (!m_player.isOpen() || m_player.loading() || !m_player.hasFrame() || m_player.buffering()) {
+        status = m_player.isOpen() && m_player.hasFrame() ? "Buffering" : "Loading video";
+        // How much has arrived, while it's still downloading.
+        uint64_t total = m_videoStream ? m_videoStream->size() : 0;
+        uint64_t have = m_videoStream ? m_videoStream->downloaded() : 0;
+        if (total > 0 && have < total)
+            status += " (" + std::to_string(have * 100 / total) + "% of " +
+                      std::to_string((total + 524288) / 1048576) + " MB)";
+        status += "...";
+        if (m_player.isOpen() && !m_player.loading() && !m_player.hasVideo())
+            status.clear();  // sound only: plays without a picture
+    }
     if (!status.empty()) {
         status = m_r.ellipsize(status, 15, W - 160);
         float tw = m_r.measureText(status, 15);
@@ -6523,6 +6803,16 @@ void App::drawVideo()
     }
     m_r.drawText(bx + 36, by - 9, clockText(pos), 13, light);
     m_r.fillRoundRect(bar, 7, Color(60, 62, 68));
+    // How much has downloaded, under the played part (bytes stand in for
+    // time). Not shown for videos played from the cache or once complete.
+    if (m_videoStream && m_videoStream->ready() && !m_videoStream->failed()) {
+        uint64_t total = m_videoStream->size(), have = m_videoStream->downloaded();
+        if (total > 0 && have < total) {
+            float d = std::clamp((float)((double)have / (double)total), 0.0f, 1.0f);
+            if (d > 0)
+                m_r.fillRoundRect({bar.x, bar.y, std::max(bar.h, bar.w * d), bar.h}, 7, Color(120, 123, 130));
+        }
+    }
     if (dur > 0) {
         float f = std::clamp((float)pos / (float)dur, 0.0f, 1.0f);
         if (f > 0)
@@ -6712,6 +7002,12 @@ void App::drawHints(Rect area)
         m_r.drawText(area.x + area.w - 18 - m_r.measureText(hints, 13), area.y + 7, hints, 13, col::faint);
         return;
     }
+    if (m_emojiOpen) {
+        hints = m_reactTo ? "(A) React   (L/R) Section   (X) Search   (B) Cancel"
+                          : "(A) Add   (L/R) Section   (X) Search   (Y) Send   (B) Done";
+        m_r.drawText(area.x + area.w - 18 - m_r.measureText(hints, 13), area.y + 7, hints, 13, col::faint);
+        return;
+    }
     if (m_statusMenuOpen) {
         hints = "(A) Set status   (Up/Down) Choose   (B) Close";
         m_r.drawText(area.x + area.w - 18 - m_r.measureText(hints, 13), area.y + 7, hints, 13, col::faint);
@@ -6762,7 +7058,7 @@ void App::drawHints(Rect area)
         if (sel >= 0 && m_selPart.kind != PartKind::None) {
             switch (m_selPart.kind) {
             case PartKind::Avatar: a = "Profile"; break;
-            case PartKind::Reply: a = "Reply"; break;
+            case PartKind::More: a = "Menu"; break;
             case PartKind::Image:
                 a = m_selPart.index < m_layout[sel].images.size() && !m_layout[sel].images[m_selPart.index].video.empty()
                         ? "Play video" : "View image";
@@ -6780,12 +7076,16 @@ void App::drawHints(Rect area)
         if (sel >= 0)
             for (int i = 0; i < m_layout[sel].spoilers && !spoiler; i++)
                 spoiler = !m_revealed.count(spoilerKey(m_layout[sel], i));
+        Channel *here = m_openChannel ? m_client.findChannel(m_openChannel) : nullptr;
+        bool can_reply = sel >= 0 && m_layout[sel].can_reply && here && m_client.canSend(*here);
         if (spoiler)
             hints = "(A) Show spoiler   ";
+        else if (can_reply)
+            hints = "(A) Reply   ";
         else if (image)
             hints = "(A) View image   ";
         if (sel >= 0 && !messageParts((size_t)sel).empty())
-            hints += "(Right) Reply/react   ";
+            hints += "(Right) Choose   ";
         hints += sel >= 0 ? "(Up/Down) Message   (RS click) Latest   " : "(Up) Messages   (Down) Text box   ";
         hints += "(X) Menu   (Y) Send   (B) Back";
     }

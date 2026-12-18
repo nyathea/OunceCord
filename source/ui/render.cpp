@@ -68,6 +68,11 @@ static const char *const kOutlineFragmentSource =
     "uniform vec4 u_ca;\n"
     "uniform vec4 u_cb;\n"
     "uniform float u_phase;\n"
+    "uniform int u_mode;\n"        // 0: two colours, 1: the Switch 2 colour wheel
+    "uniform vec3 u_wheel[4];\n"   // the wheel's anchors, a quarter turn apart
+    "uniform float u_rot;\n"       // the wheel's turn, 0..1
+    "uniform float u_glow;\n"      // the glow's fade width, in pixels
+    "uniform vec4 u_glowc;\n"
     "out vec4 o_color;\n"
     "void main() {\n"
     "    vec2 half_size = u_rect.zw * 0.5;\n"
@@ -85,6 +90,35 @@ static const char *const kOutlineFragmentSource =
     "        d = (pow(q.x * q.x * p.x + q.y * q.y * p.y, 0.2) - 1.0) * min(half_size.x, half_size.y);\n"
     "    }\n"
     "    float a = clamp(d - u_gap + 0.5, 0.0, 1.0) * clamp(u_gap + u_thick - d + 0.5, 0.0, 1.0);\n"
+    "    if (u_mode == 1) {\n"
+    // Where round the ring this is, clockwise from the top left corner:
+    // each side gets a quarter whatever its length, and each corner the
+    // colour of its point (0 top left, .25 top right, .5 bottom right, .75
+    // bottom left). Circles and squircles go by angle.
+    "        float s;\n"
+    "        if (u_shape == 2) {\n"
+    "            float ex = half_size.x - u_radius, ey = half_size.y - u_radius;\n"
+    "            float wx = max(ex, 0.001), wy = max(ey, 0.001);\n"
+    "            if (abs(rel.x) <= ex)\n"
+    "                s = rel.y < 0.0 ? 0.125 * (rel.x + wx) / wx : 0.5 + 0.125 * (wx - rel.x) / wx;\n"
+    "            else if (abs(rel.y) <= ey)\n"
+    "                s = rel.x > 0.0 ? 0.25 + 0.125 * (rel.y + wy) / wy : 0.75 + 0.125 * (wy - rel.y) / wy;\n"
+    "            else\n"
+    "                s = rel.x < 0.0 ? (rel.y < 0.0 ? 0.0 : 0.75) : (rel.y < 0.0 ? 0.25 : 0.5);\n"
+    "        } else {\n"
+    "            s = fract((atan(rel.y, rel.x) + 2.35619449) / 6.28318531);\n"
+    "        }\n"
+    "        s = fract(s - u_rot);\n"
+    "        float seg = s * 4.0;\n"
+    "        int i = int(floor(seg)) & 3;\n"
+    "        vec3 rc = mix(u_wheel[(i + 3) & 3], u_wheel[i], fract(seg));\n"
+    // A soft glow outside the ring (none over the item itself).
+    "        float outer = u_gap + u_thick;\n"
+    "        float g = d > 0.0 ? u_glowc.a * (1.0 - clamp((d - outer + u_glow * 0.5) / u_glow, 0.0, 1.0)) : 0.0;\n"
+    "        float oa = a + g * (1.0 - a);\n"
+    "        o_color = vec4((rc * a + u_glowc.rgb * g * (1.0 - a)) / max(oa, 0.0001), oa);\n"
+    "        return;\n"
+    "    }\n"
     "    float ang = atan(rel.y / max(u_rect.w, 1.0), rel.x / max(u_rect.z, 1.0));\n"
     "    float f = 0.5 + 0.5 * cos(ang - u_phase);\n"
     "    vec4 c = mix(u_cb, u_ca, f);\n"
@@ -258,6 +292,11 @@ bool Renderer::init()
     m_uOlCa = glGetUniformLocation(m_outlineProgram, "u_ca");
     m_uOlCb = glGetUniformLocation(m_outlineProgram, "u_cb");
     m_uOlPhase = glGetUniformLocation(m_outlineProgram, "u_phase");
+    m_uOlMode = glGetUniformLocation(m_outlineProgram, "u_mode");
+    m_uOlWheel = glGetUniformLocation(m_outlineProgram, "u_wheel");
+    m_uOlRot = glGetUniformLocation(m_outlineProgram, "u_rot");
+    m_uOlGlow = glGetUniformLocation(m_outlineProgram, "u_glow");
+    m_uOlGlowC = glGetUniformLocation(m_outlineProgram, "u_glowc");
 
     vs = compileShader(GL_VERTEX_SHADER, kVertexSource);
     fs = compileShader(GL_FRAGMENT_SHADER, kNv12FragmentSource);
@@ -794,6 +833,43 @@ void Renderer::drawOutline(Rect r, Shape shape, float radius, float gap, float t
     glUniform4f(m_uOlCa, ca.r / 255.0f, ca.g / 255.0f, ca.b / 255.0f, ca.a / 255.0f);
     glUniform4f(m_uOlCb, cb.r / 255.0f, cb.g / 255.0f, cb.b / 255.0f, cb.a / 255.0f);
     glUniform1f(m_uOlPhase, phase);
+    glUniform1i(m_uOlMode, 0);
+    glBindVertexArray(m_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+    offsetVerts();
+    glBufferData(GL_ARRAY_BUFFER, m_verts.size() * sizeof(Vertex), m_verts.data(), GL_STREAM_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)m_verts.size());
+    m_verts.clear();
+}
+
+void Renderer::drawWheelOutline(Rect r, Shape shape, float radius, float gap, float t, const Color wheel[4],
+                                float rot, float glow, Color glow_color)
+{
+    flush();
+    float s = m_scale, pad = gap + t + glow / 2 + 1;
+    pushQuad((r.x - pad) * s, (r.y - pad) * s, (r.x + r.w + pad) * s, (r.y + r.h + pad) * s, 0, 0, 1, 1,
+             Color(255, 255, 255));
+    glUseProgram(m_outlineProgram);
+    glUniform2f(m_uOlScreen, (float)m_surfaceW, (float)m_surfaceH);
+    glUniform4f(m_uOlRect, r.x * s + m_offPx, r.y * s, r.w * s, r.h * s);
+    glUniform1i(m_uOlShape, shape == Shape::Circle ? 0 : shape == Shape::Squircle ? 1 : 2);
+    float rad = shape == Shape::Rect ? 0.0f : std::min(radius, std::min(r.w, r.h) / 2);
+    glUniform1f(m_uOlRadius, rad * s);
+    glUniform1f(m_uOlGap, gap * s);
+    glUniform1f(m_uOlThick, t * s);
+    glUniform1f(m_uOlPhase, 0);
+    glUniform1i(m_uOlMode, 1);
+    float w[12];
+    for (int i = 0; i < 4; i++) {
+        w[i * 3] = wheel[i].r / 255.0f;
+        w[i * 3 + 1] = wheel[i].g / 255.0f;
+        w[i * 3 + 2] = wheel[i].b / 255.0f;
+    }
+    glUniform3fv(m_uOlWheel, 4, w);
+    glUniform1f(m_uOlRot, rot);
+    glUniform1f(m_uOlGlow, std::max(glow * s, 0.001f));
+    glUniform4f(m_uOlGlowC, glow_color.r / 255.0f, glow_color.g / 255.0f, glow_color.b / 255.0f,
+                glow_color.a / 255.0f);
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
     offsetVerts();

@@ -7,3 +7,4 @@
 *.map
 *.lst
 /.voice-deps/
+/.media-deps/

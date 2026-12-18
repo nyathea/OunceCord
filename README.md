@@ -40,9 +40,13 @@ authenticator app code, a text message code or a backup code next.
 
 ## Third-party code
 
-Sound in videos is decoded by [fdk-aac](https://github.com/mstorsjo/fdk-aac) (v2.0.3, decoder only), in
-`third_party/fdk-aac` under the Fraunhofer FDK AAC Codec Library license (see `third_party/fdk-aac/NOTICE`).
-It is built by the normal `make`.
+Videos are read and their sound decoded by [FFmpeg](https://ffmpeg.org/) 7.1, under the
+[LGPL 2.1](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html): only its LGPL parts are built (no GPL or
+non-free code). The normal `make` downloads the pinned FFmpeg source, checks it, and builds it into
+`.media-deps` with `tools/ffmpeg/build.sh` (configure options there); `tools/ffmpeg/horizon.patch`, from
+[KaiVideo](https://github.com/mizuiroame/kaivideo) (MIT), lets it target the Switch. FFmpeg is linked
+statically: to use a modified FFmpeg, change its version, source or options in `tools/ffmpeg/build.sh` and run
+`make` again, which rebuilds FFmpeg and relinks OunceCord against it.
 
 Emoji names and categories come from GitHub's [gemoji](https://github.com/github/gemoji) (MIT), packed into `data/assets.bin`; emoji images are [Twemoji](https://github.com/jdecked/twemoji) v15.1.0 (graphics CC-BY 4.0), built in from the `third_party/twemoji` submodule.
 

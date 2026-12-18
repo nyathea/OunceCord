@@ -4,6 +4,7 @@
 // requests. Not thread-safe: use one client per thread.
 #pragma once
 
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,6 +29,15 @@ public:
     HttpResponse request(const std::string &method, const std::string &path,
                          const HttpHeaders &headers, const std::string &body = {});
     void close() { m_socket.close(); }
+
+    // GET whose body goes to sink as it arrives (Content-Length or to-EOF
+    // bodies; not chunked). Returns the head; status 0 with error on failure.
+    // sink returns false to stop; keep_going is asked about every 250 ms
+    // while nothing arrives, and false stops too. The connection is closed
+    // afterwards.
+    HttpResponse stream(const std::string &path, const HttpHeaders &headers,
+                        const std::function<bool(const char *, size_t)> &sink,
+                        const std::function<bool()> &keep_going);
 
 private:
     std::string m_host;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "net/http.h"
 
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <strings.h>
@@ -254,5 +255,84 @@ HttpResponse HttpClient::request(const std::string &method, const std::string &p
             m_socket.close();
         return res;
     }
+    return res;
+}
+
+HttpResponse HttpClient::stream(const std::string &path, const HttpHeaders &headers,
+                                const std::function<bool(const char *, size_t)> &sink,
+                                const std::function<bool()> &keep_going)
+{
+    HttpResponse res;
+    m_socket.close();
+    if (!m_socket.connect(m_host, 443, &res.error))
+        return res;
+    if (!send("GET", path, headers, {})) {
+        m_socket.close();
+        res.error = "send failed";
+        return res;
+    }
+    bool keep_alive = true;
+    std::string extra;
+    if (!httpReadResponse(m_socket, res, false, keep_alive, &extra)) {
+        m_socket.close();
+        return res;
+    }
+    if (res.status != 200 && res.status != 206) {
+        m_socket.close();
+        return res;
+    }
+    const std::string *te = res.header("transfer-encoding");
+    if (te && toLower(*te).find("chunked") != std::string::npos) {
+        m_socket.close();
+        res.status = 0;
+        res.error = "chunked body";
+        return res;
+    }
+    const std::string *cl = res.header("content-length");
+    const bool sized = cl != nullptr;
+    uint64_t left = sized ? strtoull(cl->c_str(), nullptr, 10) : UINT64_MAX;
+    auto give = [&](const char *p, size_t n) {
+        if ((uint64_t)n > left)
+            n = (size_t)left;
+        left -= n;
+        return n == 0 || sink(p, n);
+    };
+    if (!extra.empty() && !give(extra.data(), extra.size())) {
+        m_socket.close();
+        res.status = 0;
+        res.error = "stopped";
+        return res;
+    }
+    std::vector<char> buf(64 * 1024);
+    while (left > 0) {
+        int w = m_socket.waitReadable(250);
+        if (w < 0) {
+            res.status = 0;
+            res.error = "connection lost";
+            break;
+        }
+        if (w == 0) {
+            if (!keep_going()) {
+                res.status = 0;
+                res.error = "stopped";
+                break;
+            }
+            continue;
+        }
+        long n = m_socket.read(buf.data(), buf.size());
+        if (n < 0 || (n == 0 && sized)) {
+            res.status = 0;
+            res.error = "connection closed in body";
+            break;
+        }
+        if (n == 0)
+            break;  // to-EOF body: done
+        if (!give(buf.data(), (size_t)n) || !keep_going()) {
+            res.status = 0;
+            res.error = "stopped";
+            break;
+        }
+    }
+    m_socket.close();
     return res;
 }
