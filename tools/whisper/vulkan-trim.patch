@@ -1,0 +1,67 @@
+diff -ru a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-11-23 04:11:53
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-18 16:08:03
+@@ -581,6 +581,10 @@
+     GGML_ASSERT(parameter_count <= MAX_PARAMETER_COUNT);
+     GGML_ASSERT(wg_denoms[0] > 0 && wg_denoms[1] > 0 && wg_denoms[2] > 0); // NOLINT
+ 
++    if (spv_size == 0) {
++        // OunceCord leaves out shaders for types its models don't use.
++        GGML_ABORT("ggml_vulkan: shader %s was left out of this build", pipeline->name.c_str());
++    }
+     vk::ShaderModuleCreateInfo shader_module_create_info({}, spv_size, reinterpret_cast<const uint32_t *>(spv_data));
+ 
+     // Patch SPIR-V to enable supported FP16 float controls, avoiding the need
+diff -ru a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp	2026-11-23 04:11:53
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp	2026-12-18 16:10:45
+@@ -433,6 +433,25 @@
+ }
+ 
+ static std::deque<std::future<void>> compiles;
++// OunceCord: whisper's models only use f32, f16, q5_1 and q8_0, and NVK has
++// no VK_NV_cooperative_matrix2. Shaders for other types (and the _cm2 ones)
++// are left out: their data is empty, which ggml never asks for, since it
++// builds pipelines on first use. This keeps about 30 MB out of the app.
++static bool left_out(const std::string& name) {
++    static const char * dropped[] = {
++        "q1_0", "q2_0", "q4_0", "q4_1", "q5_0", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k",
++        "iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq4_xs", "iq4_nl",
++        "mxfp4", "nvfp4", "tq1_0", "tq2_0", "bf16",
++    };
++    const std::string padded = "_" + name + "_";
++    for (const char * t : dropped) {
++        if (padded.find(std::string("_") + t + "_") != std::string::npos) {
++            return true;
++        }
++    }
++    return name.find("_cm2") != std::string::npos;
++}
++
+ void string_to_spv(std::string name, const std::string& source, const std::map<std::string, std::string>& defines, bool fp16 = true, bool coopmat = false, bool coopmat2 = false, bool f16acc = false, const std::string& suffix = "") {
+     name = name + (f16acc ? "_f16acc" : "") + (coopmat ? "_cm1" : "") + (coopmat2 ? "_cm2" : (fp16 ? "" : "_fp32")) + suffix;
+     std::string out_path = join_paths(output_dir, name + ".spv");
+@@ -444,6 +463,11 @@
+     } else if (basename(input_filepath) != source) {
+         // Only compile shader variants matching the input filename
+         return;
++    } else if (left_out(name)) {
++        // Compile threads add to shader_fnames too.
++        std::lock_guard<std::mutex> guard(lock);
++        shader_fnames.push_back(std::pair(name, out_path));
++        return;
+     }
+ 
+     compile_count_guard slot = acquire_compile_slot();
+@@ -1271,6 +1295,11 @@
+         hdr << "extern const uint64_t " << name << "_len;\n";
+         hdr << "extern const unsigned char " << name << "_data[];\n\n";
+ 
++        if (input_filepath != "" && left_out(name)) {
++            src << "const uint64_t " << name << "_len = 0;\n";
++            src << "const unsigned char " << name << "_data[4] = {0};\n\n";
++            continue;
++        }
+         if (input_filepath != "") {
+             std::string data = read_binary_file(path);
+             if (data.empty()) {

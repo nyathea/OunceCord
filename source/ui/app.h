@@ -18,6 +18,10 @@
 #include "discord/remoteauth.h"
 #include "media/stream.h"
 #include "media/videocache.h"
+#include "speech/dictation.h"
+#include "util/boost.h"
+#include "speech/selftest.h"
+#include "speech/textrules.h"
 #include "media/player.h"
 #include "settings.h"
 #include "ui/album.h"
@@ -172,7 +176,7 @@ private:
         bool operator==(const Part &o) const { return kind == o.kind && index == o.index; }
     };
     // Focusable things in the bar under the messages, picked with left/right.
-    enum class ComposeItem { Attach, RemoveImage, Text, Emoji, Send, CancelReply };
+    enum class ComposeItem { Attach, RemoveImage, Text, Mic, Emoji, Send, CancelReply };
     // Resolves names for mentions in a message (null: no message context).
     discord::MentionLookup mentionLookup(const Message *m);
 
@@ -364,7 +368,7 @@ private:
 
     // The (X) menu: write a message, attach or remove a screenshot.
     // The menu (X): for the text box, or for a message when m_menuMessage is set.
-    enum class ComposeAction { Write, Emoji, Attach, Clear, Remove, CancelReply, Reply, React, Profile, Thread };
+    enum class ComposeAction { Write, Dictate, Emoji, Attach, Clear, Remove, CancelReply, Reply, React, Profile, Thread };
     Snowflake m_menuMessage = 0;  // the message the menu is for (0: the text box)
     Rect m_menuAnchor{};          // the message's "..." button: the menu opens from it
     int menuLayout() const;       // the menu's message in m_layout, or -1
@@ -412,6 +416,36 @@ private:
     void handleEmojiInput(u64 down);
     void drawEmojiPicker();
     Rect emojiButtonRect() const;  // in the message bar
+    Rect micButtonRect() const;    // dictation, left of the emoji button
+
+    // Dictation: speak into the microphone, and the words go in the text box
+    // of the channel it started in (at the caret). In a voice call it takes
+    // the call's microphone, which sends nothing meanwhile.
+    speech::Dictation m_dictation;
+    Snowflake m_dictChannel = 0;
+    bool m_dictAsk = false;  // asking to download the model first
+    bool m_dictVoice = false;  // the voice call's microphone is lent to it
+    bool dictating() const { return m_dictAsk || m_dictation.active(); }
+    void toggleDictation();
+    void startDictation(bool confirmed = false);  // confirmed: the download
+    void updateDictation();  // per frame
+    perf::Booster m_booster;
+    void updateBoost();      // per frame: what needs faster clocks now
+    void insertDictated(Snowflake channel, const std::string &text);
+    // The last dictation put in a draft, for "scratch that" next time.
+    struct LastDictation {
+        Snowflake channel = 0;
+        size_t at = 0;
+        std::string text;
+    } m_lastDict;
+    // Words to expect, for the model: the channel's people, emotes and
+    // latest messages.
+    std::string dictationPrompt(Snowflake channel);
+    // ":skull:" for an emoji or one of the channel's emotes by name.
+    std::string dictationEmoji(Snowflake channel, const std::string &name);
+    speech::TextStyle dictationStyle() const;
+    bool handleDictationInput(u64 down);  // true: it took the input
+    void drawDictation(const Rect &area);  // inside the text box
     // Turns :shortcodes: into emotes and emoji for sending in channel ch.
     std::string convertShortcodes(const std::string &text, const Channel &ch);
 
@@ -449,6 +483,7 @@ private:
     bool m_videoOpen = false;
     ImageBlock m_videoBlock;
     VideoCache m_videoCache;  // before the streams: they save into it
+    speech::SelfTest m_speechTest;
     std::shared_ptr<StreamSource> m_videoStream;
     // Closed streams whose download thread hasn't ended yet: dropped once it
     // has, so closing never waits on the network.
@@ -512,10 +547,12 @@ private:
     bool m_settingsOpen = false;
     int m_settingsIndex = 0;
     // The main page lists the sections (each its own page) and Log out.
-    enum class SettingPage { Main, Appearance, Time, Input, Experimental, About };
+    enum class SettingPage { Main, Appearance, Time, Input, Dictation, Experimental, About };
     enum class SettingRow {
-        PageAppearance, PageTime, PageInput, PageExperimental, PageAbout, LogOut,
-        Theme, Clock, Date, Mouse, MouseHand, Touch, QrLogin, Videos, VideoCache, VideoCacheClear,
+        PageAppearance, PageTime, PageInput, PageDictation, PageExperimental, PageAbout, LogOut,
+        DictSilence, DictCasual, DictFillers, DictContext, DictGpu, DictLanguage,
+        Theme, Clock, Date, Mouse, MouseHand, Touch, QrLogin, Videos, VideoCache, VideoCacheClear, Boost,
+        SpeechModel, SpeechTest,  // develop builds: the dictation test
         Info,  // a line of the About page
     };
     struct SettingItem {

@@ -45,6 +45,14 @@ std::string Settings::toJson() const
     v.set("qr_login", json::Value::boolean(qr_login));
     v.set("videos", json::Value::boolean(videos));
     v.set("video_cache_mb", json::Value::number((int64_t)video_cache_mb));
+    v.set("boost", json::Value::number((int64_t)boost));
+    v.set("speech_model", json::Value::string(speech_model));
+    v.set("dict_silence_ms", json::Value::number((int64_t)dict_silence_ms));
+    v.set("dict_casual", json::Value::boolean(dict_casual));
+    v.set("dict_fillers", json::Value::boolean(dict_fillers));
+    v.set("dict_context", json::Value::boolean(dict_context));
+    v.set("dict_gpu", json::Value::boolean(dict_gpu));
+    v.set("dict_language", json::Value::string(dict_language));
     v.set("sidebar_collapsed", json::Value::boolean(sidebar_collapsed));
     v.set("clock24", json::Value::boolean(clock24));
     v.set("date_format", json::Value::string(date_format == DateFormat::MDY   ? "mdy"
@@ -82,6 +90,22 @@ Settings Settings::fromJson(const std::string &text)
         s.videos = v["videos"].asBool();
     if (v["video_cache_mb"].isNumber())
         s.video_cache_mb = (int)std::clamp<int64_t>(v["video_cache_mb"].asInt(), 0, 8192);
+    if (v["boost"].isNumber())
+        s.boost = (int)std::clamp<int64_t>(v["boost"].asInt(), 0, 2);
+    if (!v["speech_model"].str().empty())
+        s.speech_model = v["speech_model"].str();
+    if (v["dict_silence_ms"].isNumber())
+        s.dict_silence_ms = (int)std::clamp<int64_t>(v["dict_silence_ms"].asInt(), 500, 5000);
+    if (v["dict_casual"].isBool())
+        s.dict_casual = v["dict_casual"].asBool();
+    if (v["dict_fillers"].isBool())
+        s.dict_fillers = v["dict_fillers"].asBool();
+    if (v["dict_context"].isBool())
+        s.dict_context = v["dict_context"].asBool();
+    if (v["dict_gpu"].isBool())
+        s.dict_gpu = v["dict_gpu"].asBool();
+    if (!v["dict_language"].str().empty())
+        s.dict_language = v["dict_language"].str();
     if (v["sidebar_collapsed"].isBool())
         s.sidebar_collapsed = v["sidebar_collapsed"].asBool();
     if (v["clock24"].isBool())

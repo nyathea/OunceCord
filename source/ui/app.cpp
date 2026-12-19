@@ -205,6 +205,13 @@ bool App::init()
     m_images.init();
     m_videoCache.setLimit((uint64_t)m_settings.video_cache_mb << 20);
     m_videoCache.init();
+    m_booster.start((perf::Level)m_settings.boost);
+    if (speech::gpuCrashedLastTime() && m_settings.dict_gpu) {
+        // The app died while dictation first used the GPU: stay on the CPU.
+        m_settings.dict_gpu = false;
+        m_settings.save();
+        toast("Dictation crashed on the GPU last time, so it uses the CPU now (Settings > Dictation).", false);
+    }
     m_saver.start();
     discord::emoji::load(assets::get("emoji/table"));
     m_images.setLocalLoader([this](const std::string &path, std::string &data) {
@@ -376,6 +383,7 @@ void App::refreshAfterReconnect()
 
 void App::exit()
 {
+    m_booster.stop();  // the system's clocks back
     appletUnhook(&m_appletHook);
     closeVideo();
     m_client.stop();
@@ -861,6 +869,7 @@ std::vector<App::ComposeAction> App::composeActions()
     if (!m_client.canSend(*ch))
         return a;
     a.push_back(ComposeAction::Write);
+    a.push_back(ComposeAction::Dictate);
     a.push_back(ComposeAction::Emoji);
     a.push_back(ComposeAction::Attach);
     Draft *d = currentDraft();
@@ -981,6 +990,328 @@ Rect App::emojiButtonRect() const
 {
     Rect send = sendButtonRect();
     return {send.x - 36, send.y, 32, send.h};
+}
+
+// --- Dictation -----------------------------------------------------------------
+
+speech::TextStyle App::dictationStyle() const
+{
+    speech::TextStyle st;
+    st.casual = m_settings.dict_casual;
+    st.drop_fillers = m_settings.dict_fillers;
+    return st;
+}
+
+std::string App::dictationEmoji(Snowflake channel, const std::string &name)
+{
+    if (name.empty())
+        return {};
+    if (discord::emoji::byName(name))
+        return ":" + name + ":";
+    // The server's emotes, by name in any case ("kekw" for KEKW).
+    Channel *ch = m_client.findChannel(channel);
+    Guild *g = ch && ch->guild_id ? m_client.findGuild(ch->guild_id) : nullptr;
+    if (g)
+        for (const auto &e : g->emojis)
+            if (e.name.size() == name.size() &&
+                std::equal(e.name.begin(), e.name.end(), name.begin(), [](char a, char b) {
+                    return std::tolower((unsigned char)a) == std::tolower((unsigned char)b);
+                }))
+                return ":" + e.name + ":";
+    return {};
+}
+
+std::string App::dictationPrompt(Snowflake channel)
+{
+    if (!m_settings.dict_context)
+        return {};
+    Channel *ch = m_client.findChannel(channel);
+    if (!ch)
+        return {};
+    Guild *g = ch->guild_id ? m_client.findGuild(ch->guild_id) : nullptr;
+    const auto &msgs = m_client.messages(channel).messages;
+    // Message text as it reads: <@id> and <:name:id> markup out.
+    auto plain = [](const std::string &s) {
+        std::string out;
+        for (size_t i = 0; i < s.size(); i++) {
+            if (s[i] == '<') {
+                size_t e = s.find('>', i);
+                if (e != std::string::npos && e - i < 80) {
+                    std::string inner = s.substr(i + 1, e - i - 1);
+                    size_t c1 = inner.find(':'), c2 = inner.rfind(':');
+                    if (c1 != std::string::npos && c2 > c1)
+                        out += inner.substr(c1 + 1, c2 - c1 - 1);  // an emote's name
+                    i = e;
+                    continue;
+                }
+            }
+            out += s[i] == '\n' ? ' ' : s[i];
+        }
+        return out;
+    };
+    // People: who has spoken lately (newest first), then mentions.
+    std::vector<std::string> names;
+    auto addName = [&](const std::string &n) {
+        if (!n.empty() && names.size() < 25 && std::find(names.begin(), names.end(), n) == names.end())
+            names.push_back(n);
+    };
+    for (auto it = msgs.rbegin(); it != msgs.rend() && names.size() < 25; ++it) {
+        addName(g ? g->nameFor(it->author) : it->author.displayName());
+        for (const auto &m : it->mention_names)
+            addName(m.second);
+    }
+    std::string p = "Discord chat in #" + ch->name + (g ? " on " + g->name : std::string()) + ".";
+    if (!names.empty()) {
+        p += " People: ";
+        for (size_t i = 0; i < names.size(); i++)
+            p += (i ? ", " : "") + names[i];
+        p += ".";
+    }
+    if (g && !g->emojis.empty()) {
+        p += " Emotes:";
+        for (size_t i = 0; i < g->emojis.size() && i < 25; i++)
+            p += " " + g->emojis[i].name;
+        p += ".";
+    }
+    // The latest messages last: whisper keeps the end of a long prompt, and
+    // they set the style (slang, capitals, punctuation).
+    std::vector<std::string> recent;
+    size_t chars = 0;
+    for (auto it = msgs.rbegin(); it != msgs.rend() && recent.size() < 10 && chars < 500; ++it) {
+        std::string t = plain(it->content);
+        if (t.empty() || t.compare(0, 4, "http") == 0)
+            continue;
+        if (t.size() > 140)
+            t = t.substr(0, 140);
+        chars += t.size();
+        recent.push_back(t);
+    }
+    for (auto it = recent.rbegin(); it != recent.rend(); ++it)
+        p += " " + *it;
+    if (p.size() > 1000)
+        p = p.substr(p.size() - 1000);
+    return p;
+}
+
+void App::toggleDictation()
+{
+    if (m_dictAsk) {
+        m_dictAsk = false;
+        startDictation(true);
+        return;
+    }
+    switch (m_dictation.state()) {
+    case speech::Dictation::State::Listening: m_dictation.stop(); return;
+    case speech::Dictation::State::Downloading: m_dictation.cancel(); return;
+    case speech::Dictation::State::Transcribing: return;
+    default: startDictation(); return;
+    }
+}
+
+void App::startDictation(bool confirmed)
+{
+    if (!m_openChannel)
+        return;
+    Channel *ch = m_client.findChannel(m_openChannel);
+    if (!ch || !m_client.canSend(*ch))
+        return;
+    const speech::ModelInfo *model = speech::findModel(m_settings.speech_model);
+    if (!model)
+        model = speech::findModel(speech::kDefaultModel);
+    m_composeMenuOpen = false;
+    m_emojiOpen = false;
+    m_dictChannel = m_openChannel;
+    if (!speech::modelPresent(*model) && !confirmed) {
+        // Ask before a download that big.
+        m_dictAsk = true;
+        return;
+    }
+    if (m_speechTest.busy())
+        m_speechTest.cancel();
+    speech::DictationOptions opt;
+    opt.model_id = model->id;
+    opt.silence_ms = m_settings.dict_silence_ms;
+    opt.gpu = m_settings.dict_gpu;
+    opt.language = m_settings.dict_language;
+    opt.prompt = dictationPrompt(m_openChannel);
+    opt.external_audio = m_client.inVoice();
+    if (opt.external_audio) {
+        m_client.setVoiceDictating(true);
+        m_dictVoice = true;
+    }
+    m_dictation.start(opt);
+}
+
+void App::updateDictation()
+{
+    if (m_dictation.active()) {
+        if (m_dictation.externalAudio()) {
+            if (!m_client.inVoice()) {
+                m_dictation.stop();  // the call ended: use what was heard
+            } else {
+                std::vector<int16_t> pcm;
+                m_client.takeDictationAudio(pcm);
+                m_dictation.feed(pcm);
+            }
+        } else if (m_client.inVoice() && m_dictation.state() == speech::Dictation::State::Listening) {
+            m_dictation.stop();  // joined a call: it needs the microphone
+        }
+    }
+    // The call gets its microphone back as soon as listening ends.
+    if (m_dictVoice && m_dictation.state() != speech::Dictation::State::Listening &&
+        m_dictation.state() != speech::Dictation::State::Downloading) {
+        m_client.setVoiceDictating(false);
+        m_dictVoice = false;
+    }
+    std::string text, error;
+    if (m_dictation.takeResult(text, error)) {
+        speech::Dictated d = speech::applyTextRules(
+            text, dictationStyle(), [&](const std::string &n) { return dictationEmoji(m_dictChannel, n); });
+        if (d.scratch_previous && m_lastDict.channel == m_dictChannel) {
+            // "Scratch that" first: the previous dictation goes, if it's
+            // still there as it was put in.
+            std::string &t = m_drafts[m_dictChannel].text;
+            const LastDictation &l = m_lastDict;
+            if (l.at <= t.size() && t.compare(l.at, l.text.size(), l.text) == 0) {
+                t.erase(l.at, l.text.size());
+                if (m_kbdTyping && m_kbdChannel == m_dictChannel && m_caret > l.at)
+                    m_caret = m_caret >= l.at + l.text.size() ? m_caret - l.text.size() : l.at;
+                logf("dictation: scratched the previous %zu characters", l.text.size());
+            }
+            m_lastDict = {};
+        }
+        if (!d.text.empty())
+            insertDictated(m_dictChannel, d.text);
+        else if (!error.empty())
+            toast(error, false);
+    }
+}
+
+void App::insertDictated(Snowflake channel, const std::string &said)
+{
+    Draft &d = m_drafts[channel];
+    std::string &t = d.text;
+    const bool kbd = m_kbdTyping && m_kbdChannel == channel;
+    size_t at = kbd ? std::min(m_caret, t.size()) : t.size();
+    std::string add = said;
+    // Mid-sentence, whisper's capital first letter is wrong (but not for
+    // "I", or a word in capitals).
+    size_t back = at;
+    while (back > 0 && t[back - 1] == ' ')
+        back--;
+    const bool mid = back > 0 && !strchr(".!?\n", t[back - 1]) && !m_settings.dict_casual;
+    if (mid && add.size() > 1 && std::isupper((unsigned char)add[0]) && std::islower((unsigned char)add[1]) &&
+        !(add[0] == 'I' && (add[1] == ' ' || add[1] == '\'')))
+        add[0] = (char)std::tolower((unsigned char)add[0]);
+    if (at > 0 && t[at - 1] != ' ' && t[at - 1] != '\n' && add[0] != '\n')
+        add.insert(add.begin(), ' ');
+    if (at < t.size() && t[at] != ' ' && t[at] != '\n' && add.back() != '\n')
+        add += ' ';
+    t.insert(at, add);
+    m_lastDict = {channel, at, add};
+    if (kbd)
+        m_caret = at + add.size();
+    logf("dictation: %zu characters into the draft", add.size());
+}
+
+bool App::handleDictationInput(u64 down)
+{
+    if (m_dictAsk) {
+        if (down & HidNpadButton_A) {
+            m_dictAsk = false;
+            startDictation(true);
+        } else if (down & (HidNpadButton_B | HidNpadButton_X)) {
+            m_dictAsk = false;
+        }
+        return true;
+    }
+    using S = speech::Dictation::State;
+    const u64 stop = HidNpadButton_A | HidNpadButton_B | HidNpadButton_StickR;
+    switch (m_dictation.state()) {
+    case S::Listening:
+        if (down & stop)
+            m_dictation.stop();
+        return true;
+    case S::Downloading:
+    case S::Transcribing:
+        if (down & HidNpadButton_B)
+            m_dictation.cancel();
+        return true;
+    default: return false;
+    }
+}
+
+void App::drawDictation(const Rect &area)
+{
+    using S = speech::Dictation::State;
+    m_r.fillRoundRect(area, 6, col::bg_input);
+    const S st = m_dictation.state();
+    float x = area.x + 8, mid = area.y + area.h / 2;
+    // A little level meter while listening, three dots while busy.
+    if (st == S::Listening) {
+        float lv = m_dictation.level();
+        for (int i = 0; i < 5; i++) {
+            float shape = 1.0f - std::abs(i - 2) * 0.25f;
+            float h = 4 + 16 * std::clamp(lv * shape * 1.3f, 0.0f, 1.0f);
+            m_r.fillRoundRect({x + i * 5, mid - h / 2, 3, h}, 1.5f, col::danger);
+        }
+        x += 32;
+    } else if (!m_dictAsk) {
+        for (int d = 0; d < 3; d++) {
+            float phase = (float)((m_frameTime + d * 150) % 900) / 900.0f;
+            float a = 0.4f + 0.6f * std::max(0.0f, std::sin(phase * 6.2832f));
+            m_r.fillCircle(x + 3 + d * 8, mid, 2.6f, Color(col::text.r, col::text.g, col::text.b, (uint8_t)(a * 255)));
+        }
+        x += 32;
+    }
+    std::string text, hint;
+    Color tc = col::muted;
+    if (m_dictAsk) {
+        const speech::ModelInfo *m = speech::findModel(m_settings.speech_model);
+        if (!m)
+            m = speech::findModel(speech::kDefaultModel);
+        text = "Dictation needs its speech model (" + std::to_string((m->size + (1 << 19)) >> 20) + " MB). Download it?";
+        hint = m_mouseMode ? "Tap the mic: download" : "(A) Download   (B) Cancel";
+        tc = col::text;
+    } else if (st == S::Downloading) {
+        text = "Downloading the speech model: " + std::to_string(m_dictation.downloaded() >> 20) + " of " +
+               std::to_string(m_dictation.downloadTotal() >> 20) + " MB";
+        hint = m_mouseMode ? "Tap the mic: cancel" : "(B) Cancel";
+    } else {
+        std::string p = m_dictation.partial();
+        if (!p.empty()) {
+            p = speech::applyTextRules(p, dictationStyle(), [&](const std::string &n) {
+                    return dictationEmoji(m_dictChannel, n);
+                }).text;
+            for (size_t i; (i = p.find('\n')) != std::string::npos;)
+                p.replace(i, 1, " / ");
+            text = p;
+            tc = col::text;
+        } else {
+            text = st == S::Transcribing ? "Writing it down..." : m_dictation.heardSpeech() ? "Listening..." : "Speak now...";
+        }
+        hint = st == S::Transcribing ? (m_mouseMode ? "" : "(B) Cancel")
+                                     : m_mouseMode ? "Tap the mic: done" : "(A/B) Done";
+    }
+    float hw = hint.empty() ? 0 : m_r.measureText(hint, 13) + 12;
+    if (!hint.empty())
+        m_r.drawText(area.x + area.w - hw, mid - 8, hint, 13, col::faint);
+    // Long live text: keep its end in view.
+    float room = area.x + area.w - hw - 8 - x;
+    if (m_r.measureText(text, 16) > room) {
+        while (text.size() > 1 && m_r.measureText("..." + text, 16) > room) {
+            size_t sp = text.find(' ', 1);
+            text.erase(0, sp == std::string::npos ? 1 : sp);
+        }
+        text = "..." + text;
+    }
+    m_r.drawText(x, mid - 10, text, 16, tc);
+}
+
+Rect App::micButtonRect() const
+{
+    Rect e = emojiButtonRect();
+    return {e.x - 36, e.y, 32, e.h};
 }
 
 Rect App::emojiCardRect() const
@@ -1454,6 +1785,7 @@ std::vector<App::NavSpot> App::composeSpots()
         case ComposeItem::CancelReply: r = cancelReplyRect(); n.row = 0; break;
         case ComposeItem::Attach: r = attachButtonRect(); break;
         case ComposeItem::RemoveImage: r = removeImageRect(); break;
+        case ComposeItem::Mic: r = micButtonRect(); break;
         case ComposeItem::Emoji: r = emojiButtonRect(); break;
         case ComposeItem::Send: r = sendButtonRect(); break;
         case ComposeItem::Text: {
@@ -1677,6 +2009,7 @@ std::vector<App::ComposeItem> App::composeItems()
     if (d && d->has_image)
         items.push_back(ComposeItem::RemoveImage);
     items.push_back(ComposeItem::Text);
+    items.push_back(ComposeItem::Mic);
     items.push_back(ComposeItem::Emoji);
     items.push_back(ComposeItem::Send);
     if (d && d->reply_to)
@@ -1720,6 +2053,7 @@ void App::composeActivate(ComposeItem item)
         m_composeSel = ComposeItem::Attach;
         break;
     case ComposeItem::Text: composeMessage(); break;
+    case ComposeItem::Mic: toggleDictation(); break;
     case ComposeItem::Emoji: openEmojiPicker(); break;
     case ComposeItem::Send: sendDraft(); break;
     case ComposeItem::CancelReply:
@@ -2123,6 +2457,7 @@ void App::composeMenuChoose(ComposeAction a)
             d->reply_to = 0;
         break;
     case ComposeAction::Write: composeMessage(); break;
+    case ComposeAction::Dictate: toggleDictation(); break;
     case ComposeAction::Clear:
         if (Draft *d = currentDraft()) {
             d->text.clear();
@@ -2178,6 +2513,7 @@ void App::drawComposeMenu()
         std::string label;
         switch (a) {
         case ComposeAction::Write: label = d && !d->text.empty() ? "Edit message" : "Write a message"; break;
+        case ComposeAction::Dictate: label = "Dictate (speak a message)"; break;
         case ComposeAction::Emoji: label = "Add emoji"; break;
         case ComposeAction::Attach:
             label = d && d->has_image ? "Change attachment"
@@ -3299,6 +3635,8 @@ void App::tapAt(float x, float y)
         }
         else if (m_openChannel && sendButtonRect().contains(x, y))
             sendDraft();
+        else if (m_openChannel && micButtonRect().contains(x, y))
+            toggleDictation();
         else if (m_openChannel && emojiButtonRect().contains(x, y))
             openEmojiPicker();
         else if (m_openChannel && attachButtonRect().contains(x, y))
@@ -3977,6 +4315,8 @@ void App::handleInput()
         handleStatusMenuInput(down);
         return;
     }
+    if (dictating() && handleDictationInput(down))
+        return;
     if (m_composeMenuOpen) {
         handleComposeMenuInput(down);
         return;
@@ -4128,8 +4468,13 @@ void App::handleInput()
         } else {
             m_stickRepeatAt = 0;
         }
-        if (down & HidNpadButton_StickR)
-            clearMessageSelection();
+        // Right stick click: clears the highlight, or with none, dictates.
+        if (down & HidNpadButton_StickR) {
+            if (m_selActive)
+                clearMessageSelection();
+            else
+                toggleDictation();
+        }
     }
 }
 
@@ -4180,6 +4525,8 @@ bool App::frame()
     }
     m_images.update();
     updateVideo();
+    updateDictation();
+    updateBoost();
     handleInput();
     if (m_quit)
         return false;
@@ -5010,6 +5357,7 @@ std::vector<App::SettingItem> App::settingItems() const
         row(SettingRow::PageAppearance, 60);
         row(SettingRow::PageTime, 60);
         row(SettingRow::PageInput, 60);
+        row(SettingRow::PageDictation, 60);
         row(SettingRow::PageExperimental, 60);
         row(SettingRow::PageAbout, 60);
         y += 12;
@@ -5026,12 +5374,24 @@ std::vector<App::SettingItem> App::settingItems() const
         row(SettingRow::Touch);
         break;
     case SettingPage::Experimental:
+        row(SettingRow::Boost, 84);
         row(SettingRow::QrLogin, 72);
         row(SettingRow::Videos, 72);
         if (m_settings.videos) {
             row(SettingRow::VideoCache, 60);
             row(SettingRow::VideoCacheClear, 60);
         }
+        break;
+    case SettingPage::Dictation:
+        row(SettingRow::SpeechModel, 60);
+        row(SettingRow::DictLanguage, 60);
+        row(SettingRow::DictGpu, 60);
+        row(SettingRow::DictSilence, 60);
+        row(SettingRow::DictCasual, 60);
+        row(SettingRow::DictFillers, 60);
+        row(SettingRow::DictContext, 72);
+        if (!SystemInfo::get().release)
+            row(SettingRow::SpeechTest, 72);
         break;
     case SettingPage::About:
         for (int i = 0; i < aboutRows(); i++)
@@ -5071,6 +5431,7 @@ void App::settingsBack()
     SettingRow from = m_settingsPage == SettingPage::Appearance   ? SettingRow::PageAppearance
                       : m_settingsPage == SettingPage::Time         ? SettingRow::PageTime
                       : m_settingsPage == SettingPage::Input        ? SettingRow::PageInput
+                      : m_settingsPage == SettingPage::Dictation    ? SettingRow::PageDictation
                       : m_settingsPage == SettingPage::Experimental ? SettingRow::PageExperimental
                                                                     : SettingRow::PageAbout;
     openSettingsPage(SettingPage::Main);
@@ -5105,13 +5466,42 @@ void App::changeSetting(SettingRow row, int dir)
 {
     // Left/right (dir) only steps through choices (theme, date format);
     // switches and pages take A or a tap.
-    bool picker = row == SettingRow::Theme || row == SettingRow::Date || row == SettingRow::VideoCache;
+    bool picker = row == SettingRow::Theme || row == SettingRow::Date || row == SettingRow::VideoCache ||
+                  row == SettingRow::SpeechModel || row == SettingRow::DictSilence ||
+                  row == SettingRow::DictLanguage || row == SettingRow::Boost;
     if (dir && !picker)
         return;
     switch (row) {
     case SettingRow::PageAppearance: openSettingsPage(SettingPage::Appearance); return;
     case SettingRow::PageTime: openSettingsPage(SettingPage::Time); return;
     case SettingRow::PageInput: openSettingsPage(SettingPage::Input); return;
+    case SettingRow::PageDictation: openSettingsPage(SettingPage::Dictation); return;
+    case SettingRow::DictSilence: {
+        static const int choices[] = {1000, 1500, 2000, 3000};
+        int i = 0;
+        while (i < 3 && choices[i] < m_settings.dict_silence_ms)
+            i++;
+        i = ((i + (dir ? dir : 1)) % 4 + 4) % 4;
+        m_settings.dict_silence_ms = choices[i];
+        break;
+    }
+    case SettingRow::DictCasual: m_settings.dict_casual = !m_settings.dict_casual; break;
+    case SettingRow::DictFillers: m_settings.dict_fillers = !m_settings.dict_fillers; break;
+    case SettingRow::DictContext: m_settings.dict_context = !m_settings.dict_context; break;
+    case SettingRow::DictGpu:
+        if (dictating() || m_speechTest.busy())
+            return;
+        m_settings.dict_gpu = !m_settings.dict_gpu;
+        break;
+    case SettingRow::DictLanguage: {
+        int count = 0, i = 0;
+        const speech::Language *all = speech::languages(count);
+        while (i < count - 1 && m_settings.dict_language != all[i].code)
+            i++;
+        i = ((i + (dir ? dir : 1)) % count + count) % count;
+        m_settings.dict_language = all[i].code;
+        break;
+    }
     case SettingRow::PageExperimental: openSettingsPage(SettingPage::Experimental); return;
     case SettingRow::PageAbout: openSettingsPage(SettingPage::About); return;
     case SettingRow::Info: return;
@@ -5143,6 +5533,31 @@ void App::changeSetting(SettingRow row, int dir)
         m_settings.video_cache_mb = kVideoCacheSizes[i];
         break;
     }
+    case SettingRow::SpeechModel: {
+        if (m_speechTest.busy())
+            return;
+        int count = 0, i = 0;
+        const speech::ModelInfo *all = speech::models(count);
+        while (i < count - 1 && m_settings.speech_model != all[i].id)
+            i++;
+        i = ((i + (dir ? dir : 1)) % count + count) % count;
+        m_settings.speech_model = all[i].id;
+        break;
+    }
+    case SettingRow::SpeechTest:
+        if (m_speechTest.busy()) {
+            m_speechTest.cancel();
+        } else if (m_client.inVoice()) {
+            toast("Leave the voice call to run the dictation test.", false);
+        } else {
+            const speech::ModelInfo *m = speech::findModel(m_settings.speech_model);
+            m_speechTest.start(m ? m->id : speech::kDefaultModel, m_settings.dict_gpu);
+        }
+        return;
+    case SettingRow::Boost:
+        m_settings.boost = ((m_settings.boost + (dir ? dir : 1)) % 3 + 3) % 3;
+        m_booster.setLevel((perf::Level)m_settings.boost);
+        break;
     case SettingRow::VideoCacheClear: {
         uint64_t freed = m_videoCache.clear();
         toast(freed ? "Cleared " + sizeText(freed) + " of saved videos." : std::string("No saved videos to clear."),
@@ -5226,6 +5641,7 @@ void App::drawSettings()
     case SettingPage::Appearance: title = "Appearance"; break;
     case SettingPage::Time: title = "Date & time"; break;
     case SettingPage::Input: title = "Input"; break;
+    case SettingPage::Dictation: title = "Dictation"; break;
     case SettingPage::Experimental: title = "Experimental"; break;
     case SettingPage::About: title = "About"; break;
     }
@@ -5314,6 +5730,7 @@ void App::drawSettings()
         const char *label = "", *icon = nullptr;
         std::string desc, value;
         enum { Toggle, Picker, Page, Action } kind = Toggle;
+        const char *action = "Clear";  // Action: the button's text
         bool on = false;
         switch (it.row) {
         case SettingRow::PageAppearance:
@@ -5327,6 +5744,49 @@ void App::drawSettings()
         case SettingRow::PageInput:
             label = "Input", icon = "settings/input", kind = Page;
             desc = "Joy-Con mouse and the touch screen";
+            break;
+        case SettingRow::PageDictation:
+            label = "Dictation", icon = "mic", kind = Page;
+            desc = "Speech model, when it stops, and how text is written";
+            break;
+        case SettingRow::DictSilence: {
+            label = "Stop after quiet", kind = Picker;
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%g s", m_settings.dict_silence_ms / 1000.0);
+            value = buf;
+            desc = "How long a pause ends dictation.";
+            break;
+        }
+        case SettingRow::DictLanguage: {
+            label = "Language", kind = Picker;
+            value = speech::languageName(m_settings.dict_language);
+            const speech::ModelInfo *m = speech::findModel(m_settings.speech_model);
+            desc = m && speech::englishOnly(*m) ? "The English models always use English: pick an \"any language\" model."
+                                                 : "Spoken commands (\"new line\"...) work in English.";
+            break;
+        }
+        case SettingRow::DictGpu:
+            label = "Use the GPU";
+            desc = m_settings.dict_gpu ? "Faster, and frees the CPU. Turns itself off if it crashes."
+                                       : "On the CPU: slower, but tried and tested.";
+            on = m_settings.dict_gpu;
+            break;
+        case SettingRow::DictCasual:
+            label = "Casual style";
+            desc = m_settings.dict_casual ? "\"see you soon\": no capitals at the start, no full stop."
+                                          : "\"See you soon.\": capitals and full stops.";
+            on = m_settings.dict_casual;
+            break;
+        case SettingRow::DictFillers:
+            label = "Leave out filler words";
+            desc = "Drops um, uh and erm.";
+            on = m_settings.dict_fillers;
+            break;
+        case SettingRow::DictContext:
+            label = "Learn from the chat";
+            desc = "Gives the speech model this channel's names, emotes and latest messages, so it spells them "
+                   "right. It all stays on the console.";
+            on = m_settings.dict_context;
             break;
         case SettingRow::PageExperimental:
             label = "Experimental", icon = "settings/experimental", kind = Page;
@@ -5382,6 +5842,39 @@ void App::drawSettings()
             desc = m_settings.video_cache_mb ? "Videos you play are kept on the SD card; the oldest go first."
                                              : "Videos are downloaded every time they're played.";
             break;
+        case SettingRow::SpeechModel: {
+            label = "Dictation model", kind = Picker;
+            const speech::ModelInfo *m = speech::findModel(m_settings.speech_model);
+            if (!m)
+                m = speech::findModel(speech::kDefaultModel);
+            value = m->id;
+            desc = std::string(m->label) + ", " + std::to_string((m->size + (1 << 19)) >> 20) + " MB" +
+                   (speech::modelPresent(*m) ? ", downloaded." : ", downloaded on first use.");
+            break;
+        }
+        case SettingRow::SpeechTest:
+            label = "Dictation test", kind = Action;
+            action = m_speechTest.busy() ? "Stop" : "Test";
+            desc = m_speechTest.status();
+            break;
+        case SettingRow::Boost: {
+            label = "Speed boost", kind = Picker;
+            value = perf::levelName((perf::Level)m_settings.boost);
+            perf::BoostStatus st = m_booster.status();
+            char clocks[96];
+            snprintf(clocks, sizeof(clocks), "CPU %u, GPU %u, memory %u MHz", st.current_mhz[0], st.current_mhz[1],
+                     st.current_mhz[2]);
+            if (!st.available)
+                desc = st.error.empty() ? "Faster clocks while dictating, sending files and playing videos."
+                                        : st.error + ": clocks stay as they are.";
+            else if (m_settings.boost == 0)
+                desc = std::string("Clocks stay as the system sets them. Now: ") + clocks + ".";
+            else
+                desc = std::string(st.boosted ? "Boosted now: " : "Faster clocks while dictating, sending files and "
+                                                                  "playing videos. Now: ") +
+                       clocks + (st.ovrclock_held ? " (some held by ovrclock)." : ".");
+            break;
+        }
         case SettingRow::VideoCacheClear: {
             label = "Clear saved videos", kind = Action;
             size_t n = m_videoCache.count();
@@ -5414,7 +5907,7 @@ void App::drawSettings()
         if (kind == Page) {
             drawIcon("arrow/forward", {rx - 20, mid - 10, 20, 20}, focus ? col::text : col::faint);
         } else if (kind == Action) {
-            const char *t = "Clear";
+            const char *t = action;
             float tw = m_r.measureText(t, 15);
             Rect b{rx - tw - 28, mid - 16, tw + 28, 32};
             m_r.fillRoundRect(b, 8, focus ? col::danger : col::bg_card);
@@ -5440,7 +5933,9 @@ void App::drawSettings()
         hints = "Click a setting to change it";
     } else {
         SettingRow fr = items[m_settingsIndex].row;
-        bool picker = fr == SettingRow::Theme || fr == SettingRow::Date || fr == SettingRow::VideoCache;
+        bool picker = fr == SettingRow::Theme || fr == SettingRow::Date || fr == SettingRow::VideoCache ||
+                      fr == SettingRow::SpeechModel || fr == SettingRow::DictSilence ||
+                      fr == SettingRow::DictLanguage || fr == SettingRow::Boost;
         hints = std::string("(Up/Down) Choose   ") +
                 (fr == SettingRow::Info ? "" : picker ? "(A / Left/Right) Change   " : "(A) Select   ") +
                 (m_settingsPage == SettingPage::Main ? "(B or -) Close" : "(B) Back   (-) Close");
@@ -6448,7 +6943,7 @@ void App::drawMessages(Rect area)
             text_x = x.x + x.w + 10;
         }
     }
-    const float text_w = input.x + input.w - 16 - (can_send ? 76 : 0) - text_x;
+    const float text_w = input.x + input.w - 16 - (can_send ? 112 : 0) - text_x;
     const bool kbd = m_kbdTyping && m_kbdChannel == m_openChannel && dr;
     float extra_h = 0;
     if (kbd) {
@@ -6538,6 +7033,24 @@ void App::drawMessages(Rect area)
         m_r.drawText(text_x, input.y + input.h - 30, m_r.ellipsize(placeholder, 16, text_w), 16, col::faint);
     }
     m_inputExtraH = extra_h;  // the box's size next frame
+    const bool dict_here = dictating() && m_dictChannel == m_openChannel;
+    if (can_send && dict_here)
+        drawDictation({text_x - 6, input.y + 3, text_w + 10, input.h - 6});
+    if (can_send) {
+        // Dictation's mic: red and pulsing while it listens.
+        Rect mb = micButtonRect();
+        float cx = mb.x + mb.w / 2, cy = mb.y + mb.h / 2;
+        bool listening = dict_here && m_dictation.state() == speech::Dictation::State::Listening;
+        if (dict_here) {
+            float pulse = listening ? 0.5f + 0.5f * std::sin(m_frameTime / 160.0f) : 0.0f;
+            float rad = 14 + (listening ? 3 * m_dictation.level() + pulse : 0);
+            m_r.fillCircle(cx, cy, rad, col::danger);
+        }
+        bool m_on = hovering(mb) || composeFocused(ComposeItem::Mic);
+        drawIcon("mic", {cx - 10, cy - 10, 20, 20}, dict_here ? col::on_accent : m_on ? col::bright : col::muted);
+        if (composeFocused(ComposeItem::Mic))
+            drawFocusRing(mb, 6);
+    }
     if (can_send) {
         Rect e = emojiButtonRect();
         bool e_on = hovering(e) || composeFocused(ComposeItem::Emoji) || m_emojiOpen;
@@ -6643,6 +7156,17 @@ void App::closeVideo()
         m_oldStreams.push_back(std::move(m_videoStream));
     }
     m_videoOpen = false;
+}
+
+void App::updateBoost()
+{
+    using namespace perf;
+    // Dictation transcribes while listening too (the live text).
+    bool dict = m_dictation.active() && m_dictation.state() != speech::Dictation::State::Downloading;
+    unsigned speech = Cpu | Mem | (m_settings.dict_gpu ? Gpu : 0);
+    m_booster.want(Reason::Dictation, dict || m_speechTest.busy() ? speech : 0);
+    m_booster.want(Reason::Upload, m_client.uploadsInFlight() > 0 ? Cpu : 0);
+    m_booster.want(Reason::Video, m_videoOpen && !m_player.paused() ? Cpu | Mem : 0);
 }
 
 void App::updateVideo()
@@ -7048,6 +7572,7 @@ void App::drawHints(Rect area)
             case ComposeItem::Attach: a = "Attach"; break;
             case ComposeItem::RemoveImage: a = "Remove attachment"; break;
             case ComposeItem::Text: a = "Write"; break;
+            case ComposeItem::Mic: a = dictating() ? "Stop" : "Dictate"; break;
             case ComposeItem::Emoji: a = "Emoji"; break;
             case ComposeItem::Send: a = "Send"; break;
             case ComposeItem::CancelReply: a = "Cancel reply"; break;

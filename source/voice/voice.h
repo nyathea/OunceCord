@@ -17,6 +17,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace voice {
 
@@ -26,7 +27,7 @@ struct JoinInfo {
     uint64_t user_id = 0;
     std::string session_id;   // from our VOICE_STATE_UPDATE
     std::string token;        // from VOICE_SERVER_UPDATE
-    std::string endpoint;     // host[:port], from VOICE_SERVER_UPDATE
+    std::string endpoint;     // host[:port][/path], from VOICE_SERVER_UPDATE
 };
 
 enum class CallState { Connecting, Connected, Failed, Ended };
@@ -49,6 +50,12 @@ public:
     void stop();
     void setMuted(bool muted) { m_muted = muted; }
     void setDeafened(bool deafened) { m_deafened = deafened; }
+    // Dictation has the microphone: nothing is sent to the call (as if
+    // muted, even when unmuted), and what the microphone hears (48 kHz mono)
+    // is kept for takeDictationAudio. The microphone runs even when muted.
+    void setDictating(bool on);
+    // Moves the audio heard since the last call into out (appending).
+    void takeDictationAudio(std::vector<int16_t> &out);
 
     // Thread-safe snapshots for the UI.
     CallStatus status();
@@ -64,6 +71,9 @@ private:
     std::thread m_thread;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_muted{false}, m_deafened{false}, m_selfSpeaking{false}, m_wantsRejoin{false};
+    std::atomic<bool> m_dictating{false};
+    std::mutex m_dictMutex;
+    std::vector<int16_t> m_dictAudio;
     std::mutex m_mutex;
     CallStatus m_status;
     std::map<uint64_t, uint64_t> m_heard;  // user -> time last heard (ms)

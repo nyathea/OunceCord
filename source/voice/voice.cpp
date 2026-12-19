@@ -459,10 +459,17 @@ struct Session {
 
     void captureTick()
     {
-        bool muted = c.m_muted || c.m_deafened;
-        audio.setCapture(!muted);
+        const bool dictating = c.m_dictating;
+        bool muted = c.m_muted || c.m_deafened || dictating;
+        audio.setCapture(!muted || dictating);
         int16_t mono[kFrameSamples];
         while (audio.readFrame(mono)) {
+            if (dictating) {
+                std::lock_guard<std::mutex> lock(c.m_dictMutex);
+                // At most a minute waiting, in case nobody takes it.
+                if (c.m_dictAudio.size() < 48000 * 60)
+                    c.m_dictAudio.insert(c.m_dictAudio.end(), mono, mono + kFrameSamples);
+            }
             double sum = 0;
             int peak = 0;
             for (int i = 0; i < kFrameSamples; i++) {
@@ -554,11 +561,20 @@ struct Session {
     // Runs one WebSocket connection. Returns true to try resuming.
     bool runOnce(bool resuming)
     {
-        // The endpoint is host:port, and the port matters: Discord's voice
+        // The endpoint is host[:port][/path]. The path (the channel's ID,
+        // since December 2026) has to be in the request: without it the
+        // server answers 404.
+        // The port matters too: Discord's voice
         // servers also listen on 2053, 2083, 2087, 2096... and the server on
         // 443 of that host doesn't know a session made for another port
         // (it closes with 4006 at once).
-        std::string host = info.endpoint;
+        std::string host = info.endpoint, path = "/";
+        if (size_t slash = host.find('/'); slash != std::string::npos) {
+            path = host.substr(slash);
+            host.resize(slash);
+            if (path.back() != '/')
+                path += '/';
+        }
         int port = 443;
         if (size_t colon = host.rfind(':'); colon != std::string::npos) {
             int p = atoi(host.c_str() + colon + 1);
@@ -569,7 +585,7 @@ struct Session {
         const discord::Identity &id = discord::Identity::get();
         HttpHeaders headers = {{"User-Agent", id.userAgent()}};
         std::string error;
-        if (!ws.connect(host, "/?v=8", headers, &error, port)) {
+        if (!ws.connect(host, path + "?v=8", headers, &error, port)) {
             logf("voice: connecting to %s:%d failed: %s", host.c_str(), port, error.c_str());
             if (resuming)
                 return true;
@@ -666,6 +682,22 @@ void Connection::start(const JoinInfo &info, bool muted, bool deafened)
     m_wantsRejoin = false;
     m_running = true;
     m_thread = std::thread([this] { run(); });
+}
+
+void Connection::setDictating(bool on)
+{
+    if (m_dictating.exchange(on) == on)
+        return;
+    std::lock_guard<std::mutex> lock(m_dictMutex);
+    m_dictAudio.clear();
+    logf("voice: dictation %s the microphone", on ? "has" : "gave back");
+}
+
+void Connection::takeDictationAudio(std::vector<int16_t> &out)
+{
+    std::lock_guard<std::mutex> lock(m_dictMutex);
+    out.insert(out.end(), m_dictAudio.begin(), m_dictAudio.end());
+    m_dictAudio.clear();
 }
 
 void Connection::stop()

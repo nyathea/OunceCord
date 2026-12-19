@@ -13,6 +13,10 @@ WIP Discord Client for Switch 2 (KaiHEN)
 - Sending screenshots and video clips from the console's album
 - Playing videos in chat on the console's hardware video decoder
 - Voice support
+- Dictation: speak a message into the console's microphone (whisper.cpp, on the GPU)
+- Speed boost: faster CPU, GPU and memory clocks (through `clkrst`) only while dictating, sending a file or playing
+  a video, then the system's clocks again. Settings > Experimental sets it to Off, Light or Full. Clocks that the
+  ovrclock plugin holds for the running game are left to it.
 
 ## Building
 
@@ -26,6 +30,10 @@ make
 The first `make` also downloads and cross-builds the voice libraries (libdave, MLS++ and OpenSSL) into
 `.voice-deps/` with `tools/voice/build_deps.sh`. That needs `cmake`, `ninja`, `perl` and `curl`, and the Opus
 portlib from devkitPro (`switch-libopus`). Later builds reuse them.
+
+It also builds FFmpeg (for videos, into `.media-deps/`) and whisper.cpp (for dictation, into `.speech-deps/`).
+whisper.cpp's GPU backend compiles its shaders with `glslc`: install it with `brew install shaderc` (macOS) or
+`apt install glslc` (Debian/Ubuntu).
 
 The fonts and icons are built in from `data/assets.bin`. After changing the font or icon lists in
 `tools/pack_assets.py`, regenerate it with `python3 tools/pack_assets.py` (it needs
@@ -47,6 +55,12 @@ non-free code). The normal `make` downloads the pinned FFmpeg source, checks it,
 [KaiVideo](https://github.com/mizuiroame/kaivideo) (MIT), lets it target the Switch. FFmpeg is linked
 statically: to use a modified FFmpeg, change its version, source or options in `tools/ffmpeg/build.sh` and run
 `make` again, which rebuilds FFmpeg and relinks OunceCord against it.
+
+Dictation uses [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT) v1.9.6, built by the normal `make`
+with `tools/whisper/build.sh` into `.speech-deps`. It runs on the GPU through ggml's Vulkan backend on OunceVK, built with Khronos's
+[Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) and [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers) (Apache 2.0 / MIT). Its speech models (OpenAI's Whisper, MIT) are not part of the
+app: they are downloaded from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp) to
+`sdmc:/switch/OunceCord/models` the first time they are needed, and checked against their SHA-256.
 
 Emoji names and categories come from GitHub's [gemoji](https://github.com/github/gemoji) (MIT), packed into `data/assets.bin`; emoji images are [Twemoji](https://github.com/jdecked/twemoji) v15.1.0 (graphics CC-BY 4.0), built in from the `third_party/twemoji` submodule.
 

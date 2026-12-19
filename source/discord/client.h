@@ -116,6 +116,8 @@ public:
     uint64_t sendCooldownMs(const Channel &c);
     // Largest file we may upload in this channel (Nitro and server boosts).
     uint64_t uploadLimit(const Channel &c);
+    // Messages with a file still being sent.
+    int uploadsInFlight() const { return m_uploads; }
     // Sends a message, with a file when upload is given (content may then be empty).
     // reply_to: the message this replies to (0 for none).
     void sendMessage(Snowflake channel_id, const std::string &content, const Upload *upload = nullptr,
@@ -156,6 +158,9 @@ public:
     const VoiceCall &voiceCall() const { return m_call; }
     bool inVoice() const { return m_call.channel_id != 0; }
     voice::CallStatus voiceStatus() { return m_voice.status(); }
+    // Dictation borrowing the call's microphone (see voice::Connection).
+    void setVoiceDictating(bool on) { m_voice.setDictating(on); }
+    void takeDictationAudio(std::vector<int16_t> &out) { m_voice.takeDictationAudio(out); }
     // Who is talking in our call (user ids), ourselves included.
     std::set<Snowflake> voiceSpeaking();
     // Bumped when anyone joins, leaves or changes state in a voice channel.
@@ -214,6 +219,7 @@ private:
     void setPresenceFrom(const json::Value &p, Snowflake user_id = 0);
     void readPresences(const json::Value &list);
     std::map<Snowflake, uint64_t> m_lastSent;  // channel -> time, for slowmode
+    int m_uploads = 0;
     std::map<Snowflake, uint64_t> m_lastTyping;  // channel -> when we last said we're typing
     uint32_t m_structureVersion = 0;
     uint32_t m_messagesVersion = 0;

@@ -1085,11 +1085,16 @@ void Client::sendMessage(Snowflake channel_id, const std::string &content, const
     }
 
     std::weak_ptr<bool> alive = m_alive;
+    bool with_file = upload != nullptr;
+    if (with_file)
+        m_uploads++;
     m_rest.request(
         "POST", "/channels/" + std::to_string(channel_id) + "/messages", std::move(request_body),
-        [this, alive, channel_id, nonce](const HttpResponse &res) {
+        [this, alive, channel_id, nonce, with_file](const HttpResponse &res) {
             if (alive.expired())
                 return;
+            if (with_file && m_uploads > 0)
+                m_uploads--;
             auto &list = m_messages[channel_id].messages;
             for (auto &m : list) {
                 if (!m.pending || m.nonce != nonce)
