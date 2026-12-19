@@ -46,7 +46,7 @@ DATA		:=	data
 INCLUDES	:=	source
 APP_TITLE	:=	OunceCord
 APP_AUTHOR	:=	nyathea
-APP_VERSION	:=	0.2-beta
+APP_VERSION	:=	0.3-beta
 # develop or release (make BUILD_TYPE=release). Release hides the build
 # date, branch and commit in Settings > About.
 BUILD_TYPE	?=	develop
