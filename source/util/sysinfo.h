@@ -12,7 +12,9 @@ struct SystemInfo {
     std::string platform;     // "Ounce", "NX", or what the system reports
     std::string app;          // "0.1.0"
     std::string build_date;   // "2026-11-23 17:05", when this copy was built
-    std::string commit;       // git commit it was built from, "8425187 (modified)" with uncommitted changes
+    std::string commit;       // git commit it was built from, "Not Committed" with uncommitted changes
+    std::string branch;       // git branch it was built from
+    bool release = false;     // a release build: About leaves out the date, branch and commit
     std::string environment;  // "kaiHEN", "Atmosphère 1.9.0", or "Unknown"
 
     // Reads it once; later calls return the same.

@@ -23,13 +23,21 @@
 #ifndef BUILD_COMMIT
 #define BUILD_COMMIT "Unknown"
 #endif
+#ifndef BUILD_TYPE
+#define BUILD_TYPE "develop"
+#endif
+#ifndef BUILD_BRANCH
+#define BUILD_BRANCH "Unknown"
+#endif
 
 static SystemInfo detect()
 {
     SystemInfo info;
-    info.app = APP_VERSION;
+    info.release = std::strcmp(BUILD_TYPE, "release") == 0;
+    info.app = std::string(APP_VERSION) + " (" + BUILD_TYPE + ")";
     info.build_date = BUILD_DATE;
     info.commit = BUILD_COMMIT;
+    info.branch = BUILD_BRANCH;
 
     // The real system version and platform name come from set:sys. (On
     // Switch 2, hosversionGet() is pinned to 20.0.0.)

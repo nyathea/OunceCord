@@ -127,7 +127,10 @@ constexpr float kVoicePanelH = 60;  // call status above the user panel
 // thickness 3, antialiased edge), plus a little room: scrolling lists keep
 // this much space at their edges so the outline isn't cut off.
 constexpr float kFocusPad = 8;
-constexpr int kAboutRows = 6;  // Settings > About: app version, build date, commit, HOS, platform, environment
+// Settings > About: app version, build date, branch, commit, HOS, platform,
+// environment. Release builds leave out the build date, branch and commit.
+constexpr int kAboutAll = 7;
+int aboutRows() { return SystemInfo::get().release ? kAboutAll - 3 : kAboutAll; }
 
 constexpr float kTextSize = 17;
 constexpr float kSmallSize = 14;
@@ -688,20 +691,67 @@ void App::logOut(const std::string &message)
     m_loginInfo.clear();
 }
 
-void App::composeMessage()
+bool App::composeMessage()
 {
     if (!m_openChannel)
-        return;
+        return false;
     discord::Client &c = m_client;
     Channel *ch = c.findChannel(m_openChannel);
-    if (!ch || !c.canSend(*ch) || c.sendCooldownMs(*ch) > 0)
-        return;
+    if (!ch || !c.canSend(*ch))
+        return false;  // during slowmode you can still write; sending waits
     std::string text = m_drafts[m_openChannel].text;
     const Draft &dr = m_drafts[m_openChannel];
-    std::string header = dr.reply_to ? "Reply to @" + dr.reply_name : "Message " + ch->label();
-    if (!promptText(header.c_str(), "Type a message", text, Kbd::Message))
-        return;  // cancelled: keep the draft as it was
+    std::string header = "Message " + ch->label();
+    std::string guide = dr.reply_to ? "Replying to " + dr.reply_name : "Type a message";
+    if (!promptText(header.c_str(), guide.c_str(), text, Kbd::Message))
+        return false;  // cancelled: keep the draft as it was
     m_drafts[m_openChannel].text = text;
+    return true;
+}
+
+void App::replyWithKeyboard(size_t layout)
+{
+    Draft &d = m_drafts[m_openChannel];
+    const Snowflake prev = d.reply_to;
+    const std::string prev_name = d.reply_name;
+    startReply(layout);
+    if (!replying())
+        return;
+    if (!composeMessage()) {
+        // Cancelled: as it was before (A) was pressed.
+        Draft &d2 = m_drafts[m_openChannel];
+        d2.reply_to = prev;
+        d2.reply_name = prev_name;
+        return;
+    }
+    // Written: the text box has the focus, so (Y) or (A) on Send sends it.
+    clearMessageSelection();
+    m_composeFocus = true;
+    m_composeSel = ComposeItem::Text;
+}
+
+int App::menuLayout() const
+{
+    if (!m_menuMessage)
+        return -1;
+    for (size_t i = 0; i < m_layout.size(); i++)
+        if (m_layout[i].id == m_menuMessage)
+            return (int)i;
+    return -1;
+}
+
+void App::openMessageMenu(size_t layout, Rect anchor)
+{
+    if (layout >= m_layout.size() || !m_layout[layout].id)
+        return;
+    m_menuMessage = m_layout[layout].id;
+    m_menuAnchor = anchor;
+    if (composeActions().empty()) {
+        m_menuMessage = 0;
+        return;
+    }
+    m_composeMenuOpen = true;
+    m_composeMenuIndex = 0;
 }
 
 App::Draft *App::currentDraft()
@@ -733,12 +783,30 @@ std::vector<App::ComposeAction> App::composeActions()
     Channel *ch = m_openChannel ? m_client.findChannel(m_openChannel) : nullptr;
     if (!ch)
         return a;
+    if (m_menuMessage) {
+        int li = menuLayout();
+        if (li < 0)
+            return a;
+        const MessageLayout &L = m_layout[li];
+        const bool can_send = m_client.canSend(*ch);
+        if (L.can_reply && can_send)
+            a.push_back(ComposeAction::Reply);
+        if (L.can_reply)
+            a.push_back(ComposeAction::React);
+        if (L.author_id)
+            a.push_back(ComposeAction::Profile);
+        if (L.thread_id)
+            a.push_back(ComposeAction::Thread);
+        return a;
+    }
     if (!m_client.canSend(*ch))
         return a;
     a.push_back(ComposeAction::Write);
     a.push_back(ComposeAction::Emoji);
     a.push_back(ComposeAction::Attach);
     Draft *d = currentDraft();
+    if (d && !d->text.empty())
+        a.push_back(ComposeAction::Clear);
     if (d && d->has_image)
         a.push_back(ComposeAction::Remove);
     if (d && d->reply_to)
@@ -752,11 +820,24 @@ Rect App::composeMenuRect(size_t count) const
     if (replying())
         in.y -= kReplyBarH;
     float h = count * 44.0f + 12;
+    if (m_menuMessage) {
+        // On the right, grown out of the message's "..." button: its top
+        // right corner on the button's (or, near the bottom, its bottom
+        // right corner), kept between the header and the text box.
+        const float w = 260, top = kHeaderH + 8, bottom = in.y - 8;
+        const Rect &a = m_menuAnchor;
+        float x = a.x + a.w - w;
+        float y = a.y + h > bottom ? a.y + a.h - h : a.y;
+        x = std::clamp(x, chatX() + 8, Renderer::width() - w - 8);
+        y = std::clamp(y, top, std::max(top, bottom - h));
+        return {x, y, w, h};
+    }
     return {in.x, in.y - 8 - h, 340, h};
 }
 
 void App::openComposeMenu()
 {
+    m_menuMessage = 0;  // the text box's menu
     if (!m_openChannel || composeActions().empty())
         return;
     m_composeMenuOpen = true;
@@ -805,7 +886,8 @@ Rect App::cancelReplyRect() const
 
 void App::startReply(size_t layout)
 {
-    if (layout >= m_layout.size() || !m_layout[layout].can_reply || !canSendNow())
+    Channel *ch = m_openChannel ? m_client.findChannel(m_openChannel) : nullptr;
+    if (layout >= m_layout.size() || !m_layout[layout].can_reply || !ch || !m_client.canSend(*ch))
         return;
     Draft &d = m_drafts[m_openChannel];
     d.reply_to = m_layout[layout].id;
@@ -844,9 +926,21 @@ Rect App::emojiButtonRect() const
 
 Rect App::emojiCardRect() const
 {
-    float x = kGuildBarW + kChannelW + 16, w = Renderer::kWidth - x - 16;
-    float bottom = inputBoxRect().y - 8 - (replying() ? kReplyBarH : 0);
-    return {x, 56, w, bottom - 56};
+    // A popup like Discord's: about eight emoji across. For the text box it
+    // sits on the right above it, by the emoji button; for a reaction, by
+    // the message's "..." button (under it, or over it near the bottom).
+    const float top = 56, bottom = inputBoxRect().y - 8 - (replying() ? kReplyBarH : 0);
+    const float right = Renderer::width() - 16;
+    const float w = std::min(440.0f, right - (chatX() + 16)), h = std::min(470.0f, bottom - top);
+    float x = right - w, y = bottom - h;
+    if (m_reactTo) {
+        const Rect &a = m_menuAnchor;
+        x = a.x + a.w - w;
+        y = a.y + a.h + 6 + h <= bottom ? a.y + a.h + 6 : a.y - 6 - h;
+    }
+    x = std::clamp(x, chatX() + 16, right - w);
+    y = std::clamp(y, top, std::max(top, bottom - h));
+    return {x, y, w, h};
 }
 
 Rect App::emojiGridRect() const
@@ -894,7 +988,7 @@ void App::buildEmojiSections()
             discord::Emote em;
             em.id = e.id;
             em.name = e.name;  // a still picture, even for animated ones
-            sec.items.push_back({":" + e.name + ":", discord::emotePath(em, 64), ":" + e.name + ":"});
+            sec.items.push_back({":" + e.name + ":", discord::emotePath(em, 64), ":" + e.name + ":", e.id, e.animated});
         }
         if (!sec.items.empty())
             m_emojiSections.push_back(std::move(sec));
@@ -949,11 +1043,12 @@ void App::layoutEmojiGrid()
     m_emojiIndex = std::clamp(m_emojiIndex, 0, std::max(0, (int)m_emojiCells.size() - 1));
 }
 
-void App::openEmojiPicker()
+void App::openEmojiPicker(Snowflake react_to)
 {
     Channel *ch = m_openChannel ? m_client.findChannel(m_openChannel) : nullptr;
-    if (!ch || !m_client.canSend(*ch))
+    if (!ch || (!react_to && !m_client.canSend(*ch)))
         return;
+    m_reactTo = react_to;
     m_composeMenuOpen = false;
     m_emojiOpen = true;
     m_emojiQuery.clear();
@@ -968,6 +1063,27 @@ void App::emojiInsert(int index)
     if (index < 0 || (size_t)index >= m_emojiCells.size() || !m_openChannel)
         return;
     const EmojiCell &c = m_emojiCells[index];
+    if (m_reactTo) {
+        // A reaction: added once (picking one that's already yours does
+        // nothing), and the picker closes.
+        const EmojiItem &it = m_emojiSections[c.section].items[c.item];
+        Reaction r;
+        r.emoji_id = it.emoji_id;
+        r.emoji_name = it.emoji_id ? it.insert.substr(1, it.insert.size() - 2) : it.insert;
+        r.animated = it.animated;
+        bool mine = false;
+        for (const MessageLayout &L : m_layout)
+            if (L.id == m_reactTo)
+                for (const auto &chip : L.chips)
+                    if (chip.reaction.me && chip.reaction.emoji_id == r.emoji_id &&
+                        (r.emoji_id || chip.reaction.emoji_name == r.emoji_name))
+                        mine = true;
+        if (!mine)
+            m_client.toggleReaction(m_openChannel, m_reactTo, r);
+        m_emojiOpen = false;
+        m_reactTo = 0;
+        return;
+    }
     std::string &text = m_drafts[m_openChannel].text;
     // Custom emotes go in as :name: (turned into the emote when sent) with
     // a space so the next one doesn't run into it.
@@ -1018,7 +1134,7 @@ void App::handleEmojiInput(u64 down)
         m_emojiOpen = false;
         return;
     }
-    if (down & HidNpadButton_Y) {
+    if ((down & HidNpadButton_Y) && !m_reactTo) {
         m_emojiOpen = false;
         sendDraft();
         return;
@@ -1079,9 +1195,9 @@ void App::drawEmojiPicker()
     // Top: title and the search.
     {
         Renderer::Bold b(m_r);
-        m_r.drawText(c.x + 16, c.y + 15, "Emoji", 18, col::bright);
+        m_r.drawText(c.x + 16, c.y + 15, m_reactTo ? "React" : "Emoji", 18, col::bright);
     }
-    Rect search{c.x + 100, c.y + 10, c.w - 116, 32};
+    Rect search{c.x + 90, c.y + 10, c.w - 104, 32};
     m_r.fillRoundRect(search, 6, col::bg_panel);
     std::string q = m_emojiQuery.empty() ? (m_mouseMode || m_touching ? "Search" : "(X) Search") : m_emojiQuery;
     m_r.drawText(search.x + 12, search.y + 7, m_r.ellipsize(q, 15, search.w - 24), 15,
@@ -1148,27 +1264,27 @@ void App::drawEmojiPicker()
         if (GLuint tex = m_images.get(it.image))
             m_r.drawImage(tex, {f.x + 16, f.y + 9, 28, 28}, Shape::Rect);
         Renderer::Bold b(m_r);
-        drawLabel(f.x + 52, f.y + 13, it.name, 15, col::text, f.w / 2 - 60);
+        drawLabel(f.x + 52, f.y + 13, it.name, 15, col::text, f.w - 68);
+    } else {
+        // The controls are in the hints bar; with touch or the mouse, just this.
+        const char *hint = m_reactTo ? "Tap to react, outside to close" : "Tap to add, outside to close";
+        m_r.drawText(f.x + f.w / 2 - m_r.measureText(hint, 13) / 2, f.y + 15, hint, 13, col::faint);
     }
-    const char *hint = m_mouseMode || m_touching ? "Tap to add   Tap outside to close"
-                                                 : "(A) Add   (L/R) Section   (X) Search   (Y) Send   (B) Done";
-    m_r.drawText(f.x + f.w - 16 - m_r.measureText(hint, 13), f.y + 15, hint, 13, col::faint);
 }
 
 // --- Focus within messages and the text box row ------------------------------
 
 std::vector<App::Part> App::messageParts(size_t li) const
 {
-    // In reading order: avatar, Reply (top right), images, reactions.
+    // In reading order: avatar, the "..." button, images, thread, reactions.
     std::vector<Part> parts;
     if (li >= m_layout.size())
         return parts;
     const MessageLayout &L = m_layout[li];
     if (L.show_header)
         parts.push_back({PartKind::Avatar});
-    Channel *ch = m_openChannel ? const_cast<discord::Client &>(m_client).findChannel(m_openChannel) : nullptr;
-    if (L.can_reply && ch && const_cast<discord::Client &>(m_client).canSend(*ch))
-        parts.push_back({PartKind::Reply});
+    if (L.id && L.can_reply)
+        parts.push_back({PartKind::More});  // the "..." button: the message's menu
     for (size_t i = 0; i < L.images.size(); i++)
         parts.push_back({PartKind::Image, i});
     if (L.thread_id)
@@ -1215,7 +1331,7 @@ std::vector<App::NavSpot> App::messageSpots(size_t li) const
     if (li >= m_layout.size())
         return spots;
     const MessageLayout &L = m_layout[li];
-    const float vx = kGuildBarW + kChannelW, vw = Renderer::kWidth - vx, tx = vx + kMsgTextX;
+    const float vx = chatX(), tx = vx + kMsgTextX;
     auto add = [&](Part p, float x, int row) {
         NavSpot n;
         n.part = p;
@@ -1223,13 +1339,13 @@ std::vector<App::NavSpot> App::messageSpots(size_t li) const
         n.row = row;
         spots.push_back(n);
     };
-    // The top row: avatar, the message itself, Reply (top right).
+    // The top row: avatar, the message itself, then its "..." button on
+    // the right.
     if (L.show_header)
         add({PartKind::Avatar}, vx + kMsgAvatarX, 0);
     add({}, tx + 100, 0);
-    Channel *ch = m_openChannel ? const_cast<discord::Client &>(m_client).findChannel(m_openChannel) : nullptr;
-    if (L.can_reply && ch && const_cast<discord::Client &>(m_client).canSend(*ch))
-        add({PartKind::Reply}, vx + vw - 60, 0);
+    if (L.id && L.can_reply)
+        add({PartKind::More}, Renderer::width() - 34, 0);
     // Then pictures (one per row), the thread box and the reaction rows.
     int row = 1;
     for (size_t i = 0; i < L.images.size(); i++)
@@ -1302,7 +1418,7 @@ float App::focusX()
     for (const auto &n : composeSpots())
         if (n.item == ComposeItem::Text)
             return n.x;
-    return kGuildBarW + kChannelW + kMsgTextX + 100;
+    return chatX() + kMsgTextX + 100;
 }
 
 int App::newestVisibleMessage() const
@@ -1446,16 +1562,13 @@ void App::activatePart()
     const MessageLayout &L = m_layout[sel];
     switch (m_selPart.kind) {
     case PartKind::Avatar: openProfile((size_t)sel); break;
-    case PartKind::Reply:
-        // Like clicking Reply on Discord: the text box gets focus, so (A)
-        // writes the reply.
-        startReply((size_t)sel);
-        if (replying()) {
-            clearMessageSelection();
-            m_composeFocus = true;
-            m_composeSel = ComposeItem::Text;
-        }
+    case PartKind::More: {
+        Rect anchor{Renderer::width() - 36 - 16, kHeaderH + 8, 36, 26};
+        if (m_moreButtonLayout == sel)
+            anchor = m_moreButton;
+        openMessageMenu((size_t)sel, anchor);
         break;
+    }
     case PartKind::Image:
         if (m_selPart.index < L.images.size()) {
             const ImageBlock &img = L.images[m_selPart.index];
@@ -1550,6 +1663,24 @@ void App::drawFocusShape(Rect r, Shape shape, float radius)
     // Like the console's own cursor: an outline a few pixels outside the
     // shape, following it exactly, in a cyan-to-blue gradient whose bright
     // side travels round, gently pulsing.
+    if (SystemInfo::get().platform == "Ounce") {
+        // Switch 2: its own cursor (as sphaira draws it, after Ultrahand):
+        // blue, ice, periwinkle and pink a quarter turn apart, the wheel
+        // turning clockwise once every 6 s, ice and pink pulsing between a
+        // bright and a deep value four times a turn. The same on light and
+        // dark themes.
+        const double t = (double)(m_frameTime % 6000) / 6000.0;
+        const float ice = (float)((std::cos(2 * M_PI * (4 * t)) + 1) * 0.5);
+        const float pink = (float)((std::cos(2 * M_PI * (4 * t - 0.2)) + 1) * 0.5);
+        auto mix = [](Color a, Color b, float f) {
+            return Color((uint8_t)(a.r + (b.r - a.r) * f), (uint8_t)(a.g + (b.g - a.g) * f),
+                         (uint8_t)(a.b + (b.b - a.b) * f));
+        };
+        const Color wheel[4] = {Color::hex(0x0066ff), mix(Color::hex(0xeeffff), Color::hex(0xaaeeff), ice),
+                                Color::hex(0x8877ff), mix(Color::hex(0xffdddd), Color::hex(0xffbbbb), pink)};
+        m_r.drawWheelOutline(r, shape, radius, 1, 3, wheel, (float)t, 0, Color(0, 0, 0, 0));  // no glow
+        return;
+    }
     const float gap = 2, thick = 3;
     float secs = (float)(m_frameTime % 600000) / 1000.0f;
     float phase = secs * 2.4f;                        // about one turn every 2.6 s
@@ -1877,12 +2008,34 @@ void App::drawProfile()
 void App::composeMenuChoose(ComposeAction a)
 {
     m_composeMenuOpen = false;
+    const int li = menuLayout();
+    m_menuMessage = 0;
     switch (a) {
+    case ComposeAction::Reply:
+        if (li >= 0)
+            replyWithKeyboard((size_t)li);
+        break;
+    case ComposeAction::React:
+        if (li >= 0)
+            openEmojiPicker(m_layout[li].id);
+        break;
+    case ComposeAction::Profile:
+        if (li >= 0)
+            openProfile((size_t)li);
+        break;
+    case ComposeAction::Thread:
+        if (li >= 0)
+            openThread(m_layout[li].thread_id, m_openChannel, m_layout[li].thread_name);
+        break;
     case ComposeAction::CancelReply:
         if (Draft *d = currentDraft())
             d->reply_to = 0;
         break;
     case ComposeAction::Write: composeMessage(); break;
+    case ComposeAction::Clear:
+        if (Draft *d = currentDraft())
+            d->text.clear();
+        break;
     case ComposeAction::Emoji: openEmojiPicker(); break;
     case ComposeAction::Attach: openPicker(); break;
     case ComposeAction::Remove:
@@ -1923,7 +2076,7 @@ void App::drawComposeMenu()
         Rect it{r.x + 6, r.y + 6 + i * 44.0f, r.w - 12, 44};
         ComposeAction a = actions[i];
         bool focus = m_mouseMode ? hovering(it) : (int)i == m_composeMenuIndex;
-        bool danger = a == ComposeAction::Remove || a == ComposeAction::CancelReply;
+        bool danger = a == ComposeAction::Remove || a == ComposeAction::CancelReply || a == ComposeAction::Clear;
         bool filled = focus && m_mouseMode;  // the controller's focus is the outline
         if (filled)
             m_r.fillRoundRect(it, 6, danger ? col::danger : col::accent);
@@ -1940,6 +2093,11 @@ void App::drawComposeMenu()
             break;
         case ComposeAction::Remove: label = d && d->has_image && d->image.video ? "Remove video" : "Remove picture"; break;
         case ComposeAction::CancelReply: label = "Cancel reply"; break;
+        case ComposeAction::Clear: label = "Clear text"; break;
+        case ComposeAction::Reply: label = "Reply"; break;
+        case ComposeAction::React: label = "Add reaction"; break;
+        case ComposeAction::Profile: label = "View profile"; break;
+        case ComposeAction::Thread: label = "Open thread"; break;
         }
         Color fg = filled ? col::on_accent : danger ? col::danger : col::text;
         m_r.drawText(it.x + 14, it.y + 12, m_r.ellipsize(label, 16, it.w - 28), 16, fg);
@@ -2166,6 +2324,14 @@ bool App::canSendNow()
 
 void App::sendDraft()
 {
+    if (Channel *ch = m_openChannel ? m_client.findChannel(m_openChannel) : nullptr) {
+        if (uint64_t wait = m_client.canSend(*ch) ? m_client.sendCooldownMs(*ch) : 0) {
+            // Slowmode: the draft stays, ready to send when it ends.
+            m_composeError = "Slowmode: you can send in " + std::to_string(wait / 1000 + 1) + "s";
+            m_composeErrorUntil = m_frameTime + 2500;
+            return;
+        }
+    }
     if (!canSendNow())
         return;
     auto it = m_drafts.find(m_openChannel);
@@ -2204,8 +2370,8 @@ void App::sendDraft()
 
 Rect App::inputBoxRect() const
 {
-    float x = kGuildBarW + kChannelW, w = Renderer::kWidth - x;
-    return {x + 16, Renderer::kHeight - kHintsH - kInputH + 4, w - 32, kInputBoxH};
+    float x = chatX(), w = Renderer::width() - x;
+    return {x + 16, Renderer::height() - kHintsH - kInputH + 4, w - 32, kInputBoxH};
 }
 
 Rect App::sendButtonRect() const
@@ -2472,11 +2638,12 @@ void App::drawForum(Rect area)
     buildForumPosts();
 
     // Header: the forum's name and its guidelines.
-    drawIcon("forum", {area.x + 18, area.y + 13, 22, 22}, col::muted);
+    const float hx = area.x + 44;  // after the sidebar button
+    drawIcon("forum", {hx + 18, area.y + 13, 22, 22}, col::muted);
     float tw;
     {
         Renderer::Bold b(m_r);
-        tw = drawLabel(area.x + 46, area.y + 14, forum->name, 17, col::bright, area.w / 2);
+        tw = drawLabel(hx + 46, area.y + 14, forum->name, 17, col::bright, area.w / 2) + 44;
     }
     if (!forum->topic.empty()) {
         std::string topic = discord::emotesAsText(
@@ -2727,10 +2894,11 @@ void App::activate()
         else if (revealSpoilers((size_t)sel)) {
             // The first press shows the message's spoilers.
         }
+        else if (Channel *here = m_client.findChannel(m_openChannel);
+                 m_layout[sel].can_reply && here && m_client.canSend(*here))
+            replyWithKeyboard((size_t)sel);
         else if (!m_layout[sel].images.empty())
             openViewer((size_t)sel, 0);
-        else
-            composeMessage();
     } else if (!m_imageHits.empty()) {
         // The newest picture on screen.
         const ImageHit &h = m_imageHits.back();
@@ -2783,7 +2951,7 @@ constexpr float kGuildItem = 60;
 
 int App::hitGuild(float x, float y) const
 {
-    if (x >= kGuildBarW || m_screen != Screen::Main)
+    if (x >= kGuildBarW || m_screen != Screen::Main || !sidebarShown())
         return -1;
     float local = y - 8 + m_guildScroll;
     if (local < 0)
@@ -2795,9 +2963,9 @@ int App::hitGuild(float x, float y) const
 
 int App::hitChannelRow(float x, float y) const
 {
-    if (m_screen != Screen::Main || x < kGuildBarW || x >= kGuildBarW + kChannelW)
+    if (m_screen != Screen::Main || x < kGuildBarW || x >= kGuildBarW + kChannelW || !sidebarShown())
         return -1;
-    if (y < kHeaderH || y > Renderer::kHeight - bottomPanelH())
+    if (y < kHeaderH || y > Renderer::height() - bottomPanelH())
         return -1;
     float local = y - kHeaderH - 8 + m_channelScroll;
     if (local < 0)
@@ -2810,8 +2978,8 @@ int App::hitChannelRow(float x, float y) const
 
 Rect App::jumpPillRect() const
 {
-    float x = kGuildBarW + kChannelW, w = Renderer::kWidth - x;
-    float bottom = Renderer::kHeight - kHintsH - kInputH - (replying() ? kReplyBarH : 0);
+    float x = chatX(), w = Renderer::width() - x;
+    float bottom = Renderer::height() - kHintsH - kInputH - (replying() ? kReplyBarH : 0);
     return {x + w / 2 - 80, bottom - 36, 160, 28};
 }
 
@@ -2911,6 +3079,16 @@ void App::tapAt(float x, float y)
         }
         return;
     }
+    if (m_screen == Screen::Main && drawerWanted() && x >= kGuildBarW + kChannelW) {
+        m_pane = Pane::Messages;  // a tap beside the sheet puts it away
+        return;
+    }
+    if (m_screen == Screen::Main && !drawerWanted() && sidebarButtonRect().contains(x, y)) {
+        if (!m_client.ready())
+            return;  // greyed out while connecting
+        toggleSidebar();
+        return;
+    }
     if (m_screen == Screen::Main && m_openChannel) {
         if (hasMessagesBack() && messagesBackRect().contains(x, y)) {
             // Out of a forum post (or thread) to where it was opened from.
@@ -2923,9 +3101,9 @@ void App::tapAt(float x, float y)
                 d->reply_to = 0;
             return;
         }
-        if (m_replyButtonLayout >= 0 && m_replyButton.contains(x, y)) {
+        if (m_moreButtonLayout >= 0 && m_moreButton.contains(x, y)) {
             m_pane = Pane::Messages;
-            startReply((size_t)m_replyButtonLayout);
+            openMessageMenu((size_t)m_moreButtonLayout, m_moreButton);
             return;
         }
         for (const ReactionHit &h : m_reactionHits)
@@ -2981,6 +3159,8 @@ void App::tapAt(float x, float y)
     }
     for (PanelFocus f : {PanelFocus::Disconnect, PanelFocus::Mute, PanelFocus::Deafen, PanelFocus::Gear,
                          PanelFocus::Status}) {
+        if (!sidebarShown())
+            break;
         if (f == PanelFocus::Disconnect && !m_client.inVoice())
             continue;
         if (panelButtonRect(f).contains(x, y)) {
@@ -2988,7 +3168,7 @@ void App::tapAt(float x, float y)
             return;
         }
     }
-    if (x < kGuildBarW) {
+    if (sidebarShown() && x < kGuildBarW) {
         int index = hitGuild(x, y);
         if (index >= 0) {
             m_guildIndex = index;
@@ -2996,7 +3176,7 @@ void App::tapAt(float x, float y)
             m_channelsEntered = false;
             rebuildRows();
         }
-    } else if (x < kGuildBarW + kChannelW) {
+    } else if (sidebarShown() && x < kGuildBarW + kChannelW) {
         int index = hitChannelRow(x, y);
         if (index >= 0) {
             m_channelIndex = index;
@@ -3053,9 +3233,10 @@ App::ScrollTarget App::scrollTarget(float start_x)
         return {&m_profileScroller, &m_profileScroll, -1};
     if (m_pickerOpen)
         return {&m_pickerScroller, &m_pickerScroll, -1};
-    if (start_x >= kGuildBarW + kChannelW && inForum())
+    const float side = sidebarShown() ? kGuildBarW + kChannelW : 0;
+    if (start_x >= side && inForum())
         return {&m_forumScroller, &m_forumScroll, -1};
-    if (start_x >= kGuildBarW + kChannelW)
+    if (start_x >= side)
         return {&m_msgScroller, &m_msgScroll, 1};  // distance from the bottom
     if (start_x >= kGuildBarW)
         return {&m_channelScroller, &m_channelScroll, -1};
@@ -3260,6 +3441,124 @@ void App::drawCursor()
     m_r.fillTriangle(x + 4.5f, y + 12.5f, x + 9.8f, y + 19.0f, x + 6.8f, y + 11.5f, fill);
 }
 
+// --- Sidebar -------------------------------------------------------------------
+
+bool App::sidebarCollapsed() const { return m_settings.sidebar_collapsed; }
+
+bool App::drawerWanted() const
+{
+    // Not while connecting or reopening the last channel: the focus starts
+    // on the server list then, and would bring the sheet in for a moment.
+    return sidebarCollapsed() && m_screen == Screen::Main && m_pane != Pane::Messages && m_client.ready() &&
+           !m_restorePending;
+}
+
+bool App::sidebarShown() const { return !sidebarCollapsed() || drawerWanted(); }
+
+float App::chatX() const { return sidebarCollapsed() ? 0 : kGuildBarW + kChannelW; }
+
+Rect App::sidebarButtonRect() const { return {chatX() + 8, 4, 40, 40}; }
+
+void App::toggleSidebar()
+{
+    m_settings.sidebar_collapsed = !m_settings.sidebar_collapsed;
+    if (!m_settings.save())
+        logf("app: couldn't save settings");
+    if (m_settings.sidebar_collapsed)
+        m_pane = Pane::Messages;
+    m_layoutVersion = ~0u;  // the chat changed width
+    logf("app: sidebar %s", m_settings.sidebar_collapsed ? "collapsed" : "pinned");
+}
+
+void App::drawSidebarButton()
+{
+    // Three bars, like Discord's.
+    Rect b = sidebarButtonRect();
+    const bool ready = m_client.ready();  // greyed out while connecting
+    const bool hot = ready && hovering(b);
+    if (hot)
+        m_r.fillRoundRect(b, 8, col::hover);
+    Color c = !ready ? col::faint : hot ? col::bright : col::text;
+    for (int i = 0; i < 3; i++)
+        m_r.fillRoundRect({b.x + 10, b.y + 12 + i * 7.0f, 20, 2.5f}, 1.25f, c);
+}
+
+void App::drawLoading()
+{
+    const float W = Renderer::width(), H = Renderer::height();
+    // A soft band of light sweeps across every placeholder, top-left to
+    // bottom-right, every 1.6 s.
+    const float sweep = (float)(m_frameTime % 1600) / 1600.0f;
+    const float band = -400 + sweep * (W + H * 0.5f + 800);
+    auto shade = [&](float x, float y) {
+        float d = x + y * 0.5f - band;
+        float k = std::exp(-(d * d) / (2 * 150.0f * 150.0f));
+        auto mix = [&](uint8_t a, uint8_t b) { return (uint8_t)(a + (b - a) * 0.3f * k); };
+        Color a = col::bg_input, b = col::faint;
+        return Color(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b));
+    };
+    auto bar = [&](float x, float y, float w, float h) {
+        m_r.fillRoundRect({x, y, w, h}, h / 2, shade(x + w / 2, y));
+    };
+    auto dot = [&](float cx, float cy, float r) { m_r.fillCircle(cx, cy, r, shade(cx, cy)); };
+    // The same "random" widths every frame.
+    auto rnd = [](int i) {
+        float v = std::sin(i * 12.9898f) * 43758.5453f;
+        return v - std::floor(v);
+    };
+
+    if (!sidebarCollapsed()) {
+        m_r.fillRect({0, 0, kGuildBarW, H}, col::bg_guilds);
+        for (int i = 0; 14 + i * 60.0f + 48 < H; i++) {
+            const float gy = 14 + i * 60.0f;
+            m_r.fillShape({kGuildBarW / 2 - 24, gy, 48, 48}, Shape::Squircle, shade(kGuildBarW / 2, gy + 24));
+            if (i == 0)
+                m_r.fillRect({18, 14 + 60.0f - 6, kGuildBarW - 36, 2}, col::bg_input);  // under Home
+        }
+        const float lx = kGuildBarW, lh = H - bottomPanelH();
+        m_r.fillRect({lx, 0, kChannelW, lh}, col::bg_channels);
+        bar(lx + 16, 17, 130, 14);  // the server's name
+        m_r.fillRect({lx, kHeaderH - 1, kChannelW, 1}, col::bg_guilds);
+        float y = kHeaderH + 18;
+        for (int i = 0; y + 20 < lh; i++) {
+            if (i % 6 == 0) {
+                bar(lx + 14, y + 4, 60 + 50 * rnd(i), 9);  // a category
+                y += 30;
+                continue;
+            }
+            bar(lx + 16, y + 6, 16, 16);
+            bar(lx + 42, y + 8, (kChannelW - 70) * (0.35f + 0.5f * rnd(i)), 12);
+            y += kRowH;
+        }
+        const float py = H - kUserPanelH;
+        m_r.fillRect({lx, py, kChannelW, kUserPanelH}, col::bg_panel);
+        dot(lx + 28, py + kUserPanelH / 2, 16);
+        bar(lx + 52, py + kUserPanelH / 2 - 12, 90, 11);
+        bar(lx + 52, py + kUserPanelH / 2 + 4, 56, 9);
+    }
+
+    const float cx = chatX(), cw = W - cx;
+    const float bottom = H - kHintsH - kInputH;
+    m_r.fillRect({cx, kHeaderH, cw, bottom - kHeaderH}, col::bg_messages);
+    Rect b = sidebarButtonRect();
+    bar(b.x + b.w + 12, 17, 150, 14);  // the channel's name
+    float y = kHeaderH + 20;
+    for (int i = 0;; i++) {
+        int lines = 1 + (int)(rnd(i + 40) * 3);
+        float h = 26 + lines * 22;
+        if (y + h > bottom - 12)
+            break;
+        dot(cx + 36, y + 20, 20);
+        bar(cx + 72, y + 4, 80 + 70 * rnd(i + 80), 13);
+        bar(cx + 72 + 80 + 70 * rnd(i + 80) + 10, y + 6, 46, 9);  // the time
+        for (int j = 0; j < lines; j++)
+            bar(cx + 72, y + 30 + j * 22, (cw - 120) * (0.3f + 0.65f * rnd(i * 7 + j)), 12);
+        y += h + 22;
+    }
+    m_r.fillRect({cx, bottom, cw, kInputH}, col::bg_messages);
+    m_r.fillRoundRect({cx + 16, bottom + 4, cw - 32, kInputBoxH}, 8, shade(cx + cw / 2, bottom));
+}
+
 void App::handleInput()
 {
     padUpdate(&m_pad);
@@ -3433,8 +3732,23 @@ void App::handleInput()
         activate();
     if (down & HidNpadButton_B)
         back();
-    if (down & HidNpadButton_X && m_pane != Pane::Guilds)
-        openComposeMenu();
+    if (down & HidNpadButton_X && m_pane != Pane::Guilds) {
+        int sel = selectedIndex();
+        if (m_pane == Pane::Messages && !m_composeFocus && sel >= 0) {
+            // Out of its "..." button (drawn on the highlighted message), or
+            // where that button would be.
+            Rect anchor{Renderer::width() - 36 - 16, kHeaderH + 8, 36, 26};
+            if (m_moreButtonLayout == sel)
+                anchor = m_moreButton;
+            else
+                for (const auto &mh : m_messageHits)
+                    if (mh.second == (size_t)sel)
+                        anchor = {mh.first.x + mh.first.w - 36 - 16, mh.first.y + 4, 36, 26};
+            openMessageMenu((size_t)sel, anchor);
+        } else {
+            openComposeMenu();
+        }
+    }
     if (down & HidNpadButton_Y && m_openChannel)
         sendDraft();
     // L/R jump between servers from anywhere.
@@ -3698,19 +4012,42 @@ void App::drawQrPanel(Rect area)
 
 void App::drawMain()
 {
-    const float H = Renderer::kHeight, W = Renderer::kWidth;
+    const float H = Renderer::height(), W = Renderer::width();
     m_guildIndex = std::clamp(m_guildIndex, 0, (int)m_client.guilds().size());
     rebuildRows();
-    drawGuildBar({0, 0, kGuildBarW, H});
-    drawChannelList({kGuildBarW, 0, kChannelW, H - bottomPanelH()});
-    if (m_client.inVoice())
-        drawVoicePanel({kGuildBarW, H - kUserPanelH - kVoicePanelH, kChannelW, kVoicePanelH});
-    drawUserPanel({kGuildBarW, H - kUserPanelH, kChannelW, kUserPanelH});
-    drawMessages({kGuildBarW + kChannelW, 0, W - kGuildBarW - kChannelW, H - kHintsH});
-    drawHints({kGuildBarW + kChannelW, H - kHintsH, W - kGuildBarW - kChannelW, kHintsH});
+    auto drawSidebar = [&] {
+        drawGuildBar({0, 0, kGuildBarW, H});
+        drawChannelList({kGuildBarW, 0, kChannelW, H - bottomPanelH()});
+        if (m_client.inVoice())
+            drawVoicePanel({kGuildBarW, H - kUserPanelH - kVoicePanelH, kChannelW, kVoicePanelH});
+        drawUserPanel({kGuildBarW, H - kUserPanelH, kChannelW, kUserPanelH});
+    };
+    const float cx = chatX();
+    if (!sidebarCollapsed())
+        drawSidebar();
+    drawMessages({cx, 0, W - cx, H - kHintsH});
+    drawSidebarButton();
+    drawHints({cx, H - kHintsH, W - cx, kHintsH});
+    // The sheet eases in and out over about a fifth of a second.
+    const float target = drawerWanted() ? 1.0f : 0.0f;
+    m_drawerT += (target - m_drawerT) * (1 - std::exp(-m_frameDt * 20));
+    if (std::fabs(target - m_drawerT) < 0.005f)
+        m_drawerT = target;
+    if (sidebarCollapsed() && m_drawerT > 0) {
+        const float sw = kGuildBarW + kChannelW;
+        m_r.fillRect({0, 0, W, H}, Color(0, 0, 0, (uint8_t)(150 * m_drawerT)));
+        m_r.setOffsetX(-sw * (1 - m_drawerT));
+        drawSidebar();
+        m_r.fillRect({sw, 0, 3, H}, Color(0, 0, 0, 70));  // its edge
+        m_r.setOffsetX(0);
+    }
 
-    if (!m_client.ready()) {
-        // Connecting overlay.
+    if (!m_client.ready())
+        drawLoading();
+    // A box only when something's wrong: offline, or the gateway reported
+    // an error (a plain connect has no detail).
+    if (!m_client.ready() && (!netIsConnected() || m_client.status() == discord::GatewayStatus::Fatal ||
+                              !m_client.statusDetail().empty())) {
         Rect box{W / 2 - 220, H / 2 - 60, 440, 120};
         m_r.fillRect({0, 0, W, H}, Color(0, 0, 0, 140));
         m_r.fillRoundRect(box, 10, col::bg_card);
@@ -4324,7 +4661,7 @@ std::vector<App::SettingItem> App::settingItems() const
         row(SettingRow::Videos, 72);
         break;
     case SettingPage::About:
-        for (int i = 0; i < kAboutRows; i++)
+        for (int i = 0; i < aboutRows(); i++)
             row(SettingRow::Info, 48, i);
         break;
     }
@@ -4472,8 +4809,8 @@ bool App::hasMessagesBack() const { return m_openChannel && (m_openForum || m_th
 
 Rect App::messagesBackRect() const
 {
-    float x = kGuildBarW + kChannelW;
-    return {x + 8, 4, 40, 40};
+    Rect b = sidebarButtonRect();
+    return {b.x + b.w + 4, 4, 40, 40};
 }
 
 Rect App::settingsBackRect() const
@@ -4562,10 +4899,13 @@ void App::drawSettings()
         }
         if (it.row == SettingRow::Info) {
             // About: label and value, read only.
-            const std::pair<const char *, const std::string *> rows[kAboutRows] = {
-                {"App version", &si.app}, {"Build date", &si.build_date}, {"Commit", &si.commit},
+            const std::pair<const char *, const std::string *> all[kAboutAll] = {
+                {"App version", &si.app}, {"Build date", &si.build_date}, {"Branch", &si.branch}, {"Commit", &si.commit},
                 {"HOS version", &si.hos}, {"Platform", &si.platform},     {"Environment", &si.environment}};
-            const auto &p = rows[std::clamp(it.info, 0, kAboutRows - 1)];
+            int idx = std::clamp(it.info, 0, aboutRows() - 1);
+            if (si.release && idx > 0)
+                idx += 3;  // past the build date, branch and commit
+            const auto &p = all[idx];
             m_r.fillRoundRect(r, 8, col::bg_input);
             if (focus && !m_mouseMode)
                 drawFocusRing(r, 8);
@@ -5280,7 +5620,7 @@ void App::drawMessages(Rect area)
     m_messageHits.clear();
     m_avatarHits.clear();
     m_spoilerHits.clear();
-    m_replyButtonLayout = -1;
+    m_moreButtonLayout = -1;
     m_threadHits.clear();
     if (inForum()) {
         m_forumHits.clear();
@@ -5300,7 +5640,7 @@ void App::drawMessages(Rect area)
         return;
     }
     std::string title = ch->label();
-    float tx0 = area.x + 18;
+    float tx0 = sidebarButtonRect().x + sidebarButtonRect().w + 10;
     if (hasMessagesBack()) {
         // A forum post or thread: a back arrow to where it was opened from
         // (B does the same on a controller).
@@ -5383,7 +5723,6 @@ void App::drawMessages(Rect area)
     }
     const float lh = m_r.lineHeight(kTextSize);
     const float tx = view.x + kMsgTextX;
-    const bool can_reply_here = m_client.canSend(*ch);
     for (size_t li = 0; li < m_layout.size(); li++) {
         const MessageLayout &L = m_layout[li];
         if (y + L.height < view.y || y > view.y + view.h) {
@@ -5567,22 +5906,24 @@ void App::drawMessages(Rect area)
                 m_reactionHits.push_back({{r.x, top, r.w, bottom - top}, li, ci});
             }
         }
-        // Reply button on the highlighted or hovered message.
-        if (L.can_reply && can_reply_here && ((int)li == sel || hovered)) {
-            const char *label = "Reply";
-            float bw = m_r.measureText(label, 13) + 24 + 20;
-            Rect b{view.x + view.w - bw - 16, std::max(msg_top + 4, view.y + 4), bw, 26};
-            if (b.y + b.h <= view.y + view.h) {
-                bool focused = partFocused(li, PartKind::Reply);
-                bool on = hovering(b) && !focused;  // the controller's focus is the outline
+        // A "..." button for the message's menu, on the hovered message or
+        // the one picked by tapping (the controller uses (X) instead).
+        if (L.id && L.can_reply && ((int)li == sel || hovered) && (m_mouseMode || m_touching || m_selActive)) {
+            Rect b{view.x + view.w - 36 - 16, std::max(msg_top + 4, view.y + 4), 36, 26};
+            // Hidden while its menu is open: the menu grows out of it.
+            const bool menu_open = m_composeMenuOpen && m_menuMessage == L.id;
+            if (b.y + b.h <= view.y + view.h && !menu_open) {
+                bool on = hovering(b) && !partFocused(li, PartKind::More);  // the controller's focus is the ring
+                if (partFocused(li, PartKind::More))
+                    drawFocusRing({b.x - 1, b.y - 1, b.w + 2, b.h + 2}, 7);
                 m_r.fillRoundRect({b.x - 1, b.y - 1, b.w + 2, b.h + 2}, 7, on ? col::bright : col::bg_guilds);
                 m_r.fillRoundRect(b, 6, on ? col::accent : col::bg_panel);
-                drawIcon("reply", {b.x + 10, b.y + 5, 16, 16}, on ? col::on_accent : focused ? col::bright : col::muted);
-                m_r.drawText(b.x + 32, b.y + 5, label, 13, on ? col::on_accent : focused ? col::bright : col::text);
-                if (focused)
-                    drawFocusRing({b.x - 1, b.y - 1, b.w + 2, b.h + 2}, 7);
-                m_replyButton = b;
-                m_replyButtonLayout = (int)li;
+                for (int d = -1; d <= 1; d++)
+                    m_r.fillCircle(b.x + b.w / 2 + d * 8, b.y + b.h / 2, 2.2f, on ? col::on_accent : col::text);
+            }
+            if (b.y + b.h <= view.y + view.h) {
+                m_moreButton = b;
+                m_moreButtonLayout = (int)li;
             }
         }
         // The highlighted message itself has the controller's focus: the
@@ -6115,6 +6456,12 @@ void App::drawHints(Rect area)
         m_r.drawText(area.x + area.w - 18 - m_r.measureText(hints, 13), area.y + 7, hints, 13, col::faint);
         return;
     }
+    if (m_emojiOpen) {
+        hints = m_reactTo ? "(A) React   (L/R) Section   (X) Search   (B) Cancel"
+                          : "(A) Add   (L/R) Section   (X) Search   (Y) Send   (B) Done";
+        m_r.drawText(area.x + area.w - 18 - m_r.measureText(hints, 13), area.y + 7, hints, 13, col::faint);
+        return;
+    }
     if (m_statusMenuOpen) {
         hints = "(A) Set status   (Up/Down) Choose   (B) Close";
         m_r.drawText(area.x + area.w - 18 - m_r.measureText(hints, 13), area.y + 7, hints, 13, col::faint);
@@ -6165,7 +6512,7 @@ void App::drawHints(Rect area)
         if (sel >= 0 && m_selPart.kind != PartKind::None) {
             switch (m_selPart.kind) {
             case PartKind::Avatar: a = "Profile"; break;
-            case PartKind::Reply: a = "Reply"; break;
+            case PartKind::More: a = "Menu"; break;
             case PartKind::Image:
                 a = m_selPart.index < m_layout[sel].images.size() && !m_layout[sel].images[m_selPart.index].video.empty()
                         ? "Play video" : "View image";
@@ -6182,12 +6529,16 @@ void App::drawHints(Rect area)
         if (sel >= 0)
             for (int i = 0; i < m_layout[sel].spoilers && !spoiler; i++)
                 spoiler = !m_revealed.count(spoilerKey(m_layout[sel], i));
+        Channel *here = m_openChannel ? m_client.findChannel(m_openChannel) : nullptr;
+        bool can_reply = sel >= 0 && m_layout[sel].can_reply && here && m_client.canSend(*here);
         if (spoiler)
             hints = "(A) Show spoiler   ";
+        else if (can_reply)
+            hints = "(A) Reply   ";
         else if (image)
             hints = "(A) View image   ";
         if (sel >= 0 && !messageParts((size_t)sel).empty())
-            hints += "(Right) Reply/react   ";
+            hints += "(Right) Choose   ";
         hints += sel >= 0 ? "(Up/Down) Message   (RS click) Latest   " : "(Up) Messages   (Down) Text box   ";
         hints += "(X) Menu   (Y) Send   (B) Back";
     }

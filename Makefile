@@ -47,6 +47,9 @@ INCLUDES	:=	source
 APP_TITLE	:=	OunceCord
 APP_AUTHOR	:=	nyathea
 APP_VERSION	:=	0.2.1-beta
+# develop or release (make BUILD_TYPE=release). Release hides the build
+# date, branch and commit in Settings > About.
+BUILD_TYPE	?=	develop
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -170,7 +173,7 @@ $(BUILD):
 	@[ -d $@ ] || mkdir -p $@
 	@$(MAKE) --no-print-directory -f $(CURDIR)/third_party/fdk-aac.mk OUT=$(BUILD)/fdk-aac
 	@DEVKITPRO=$(DEVKITPRO) $(CURDIR)/tools/voice/build_deps.sh
-	@sh $(CURDIR)/tools/build_info.sh $(CURDIR)/$(BUILD)/build_info.h $(CURDIR)
+	@sh $(CURDIR)/tools/build_info.sh $(CURDIR)/$(BUILD)/build_info.h $(CURDIR) $(BUILD_TYPE)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
 #---------------------------------------------------------------------------------

@@ -152,7 +152,7 @@ private:
     std::string spoilerKey(const MessageLayout &L, int spoiler) const;
     bool revealSpoilers(size_t layout);  // false if none were hidden
     // A focusable part of the highlighted message, picked with left/right.
-    enum class PartKind { None, Avatar, Reply, Image, Thread, Reaction };
+    enum class PartKind { None, Avatar, More, Image, Thread, Reaction };
     struct Part {
         PartKind kind = PartKind::None;
         size_t index = 0;  // image or chip
@@ -210,6 +210,20 @@ private:
     uint64_t m_restoreSince = 0;
     uint32_t m_seenConnections = 0;
     bool m_woke = false;  // set by the applet hook on resume from sleep
+    // The server/channel sidebar: pinned beside the chat, or collapsed.
+    // Collapsed, it comes in as a sheet over the chat
+    // while it has the focus, and goes when a channel is picked.
+    bool sidebarCollapsed() const;
+    bool drawerWanted() const;  // collapsed, and the sidebar has the focus
+    bool sidebarShown() const;  // can be seen and tapped now
+    float chatX() const;        // where the chat starts
+    Rect sidebarButtonRect() const;
+    void toggleSidebar();
+    void drawSidebarButton();
+    // While connecting: shimmering placeholders where the servers, channels
+    // and messages will be.
+    void drawLoading();
+    float m_drawerT = 0;  // the sheet: 0 away .. 1 all the way in
     AppletHookCookie m_appletHook{};
     static void onAppletHook(AppletHookType type, void *param);
     void trackPlace();
@@ -244,8 +258,8 @@ private:
     std::vector<SpoilerHit> m_spoilerHits;                // hidden spoilers drawn this frame
     std::vector<std::pair<Rect, size_t>> m_messageHits;  // visible messages, for taps
     std::vector<std::pair<Rect, size_t>> m_avatarHits;   // avatars drawn this frame
-    Rect m_replyButton{};                                 // on the highlighted/hovered message
-    int m_replyButtonLayout = -1;                         // -1: not shown
+    Rect m_moreButton{};                                  // "...": the highlighted/hovered message's menu
+    int m_moreButtonLayout = -1;                          // -1: not shown
     Part m_selPart;                       // part of the highlighted message with focus
     bool m_composeFocus = false;          // focus is in the text box row
     ComposeItem m_composeSel = ComposeItem::Text;
@@ -336,7 +350,16 @@ private:
     uint64_t m_composeErrorUntil = 0;
 
     // The (X) menu: write a message, attach or remove a screenshot.
-    enum class ComposeAction { Write, Emoji, Attach, Remove, CancelReply };
+    // The menu (X): for the text box, or for a message when m_menuMessage is set.
+    enum class ComposeAction { Write, Emoji, Attach, Clear, Remove, CancelReply, Reply, React, Profile, Thread };
+    Snowflake m_menuMessage = 0;  // the message the menu is for (0: the text box)
+    Rect m_menuAnchor{};          // the message's "..." button: the menu opens from it
+    int menuLayout() const;       // the menu's message in m_layout, or -1
+    void openMessageMenu(size_t layout, Rect anchor);
+    // (A) on a message: reply to it, straight into the keyboard.
+    void replyWithKeyboard(size_t layout);
+    // The emoji picker adds a reaction to this message instead of typing.
+    Snowflake m_reactTo = 0;
     bool m_composeMenuOpen = false;
     int m_composeMenuIndex = 0;
 
@@ -345,6 +368,8 @@ private:
         std::string insert;  // added to the draft: ":name:" for custom emotes, the emoji itself
         std::string image;   // CDN path or Twemoji URL
         std::string name;    // shown under the grid
+        Snowflake emoji_id = 0;  // custom emotes, for reacting
+        bool animated = false;
     };
     struct EmojiSection {
         std::string title;
@@ -364,7 +389,7 @@ private:
     bool m_emojiScrollPending = false;
     Scroller m_emojiScroller;
     std::string m_emojiQuery;
-    void openEmojiPicker();
+    void openEmojiPicker(Snowflake react_to = 0);  // react_to: add a reaction to it
     void buildEmojiSections();  // for the open channel and m_emojiQuery
     void layoutEmojiGrid();
     Rect emojiCardRect() const;
@@ -512,7 +537,7 @@ private:
     void finishLogin(const std::string &token);
     void logOut(const std::string &message);
     // Opens the keyboard on the channel's draft; it doesn't send.
-    void composeMessage();
+    bool composeMessage();  // false if the keyboard was cancelled
     void sendDraft();
     Draft *currentDraft();  // null when there is none
     bool draftHasContent(const Draft *d) const;

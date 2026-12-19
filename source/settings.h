@@ -16,6 +16,7 @@ struct Settings {
     bool touch = true;     // the touch screen
     bool qr_login = false; // experimental: log in by scanning a QR code
     bool videos = false;   // experimental: play videos in chat, send album clips
+    bool sidebar_collapsed = false;  // the server/channel list hidden beside the chat
     bool clock24 = true;   // 24-hour times (else 12-hour with AM/PM)
     DateFormat date_format = DateFormat::YMD;
     // Kept between launches: the status picked in the user panel ("online",
