@@ -554,11 +554,20 @@ struct Session {
     // Runs one WebSocket connection. Returns true to try resuming.
     bool runOnce(bool resuming)
     {
-        // The endpoint is host:port, and the port matters: Discord's voice
+        // The endpoint is host[:port][/path]. The path (the channel's ID,
+        // since December 2026) has to be in the request: without it the
+        // server answers 404.
+        // The port matters too: Discord's voice
         // servers also listen on 2053, 2083, 2087, 2096... and the server on
         // 443 of that host doesn't know a session made for another port
         // (it closes with 4006 at once).
-        std::string host = info.endpoint;
+        std::string host = info.endpoint, path = "/";
+        if (size_t slash = host.find('/'); slash != std::string::npos) {
+            path = host.substr(slash);
+            host.resize(slash);
+            if (path.back() != '/')
+                path += '/';
+        }
         int port = 443;
         if (size_t colon = host.rfind(':'); colon != std::string::npos) {
             int p = atoi(host.c_str() + colon + 1);
@@ -569,7 +578,7 @@ struct Session {
         const discord::Identity &id = discord::Identity::get();
         HttpHeaders headers = {{"User-Agent", id.userAgent()}};
         std::string error;
-        if (!ws.connect(host, "/?v=8", headers, &error, port)) {
+        if (!ws.connect(host, path + "?v=8", headers, &error, port)) {
             logf("voice: connecting to %s:%d failed: %s", host.c_str(), port, error.c_str());
             if (resuming)
                 return true;

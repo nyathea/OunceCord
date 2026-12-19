@@ -26,7 +26,7 @@ struct JoinInfo {
     uint64_t user_id = 0;
     std::string session_id;   // from our VOICE_STATE_UPDATE
     std::string token;        // from VOICE_SERVER_UPDATE
-    std::string endpoint;     // host[:port], from VOICE_SERVER_UPDATE
+    std::string endpoint;     // host[:port][/path], from VOICE_SERVER_UPDATE
 };
 
 enum class CallState { Connecting, Connected, Failed, Ended };
