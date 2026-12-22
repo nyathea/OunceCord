@@ -14,10 +14,7 @@ WIP Discord Client for Switch 2 (KaiHEN)
 - Sending screenshots and video clips from the console's album
 - Playing videos in chat on the console's hardware video decoder
 - Voice support
-- Dictation: speak a message into the console's microphone (whisper.cpp, on the GPU)
-- Speed boost: faster CPU, GPU and memory clocks (through `clkrst`) only while dictating, sending a file or playing
-  a video, then the system's clocks again. Settings > Experimental turns it off. Clocks that the ovrclock
-  plugin holds for the running game are left to it.
+- Dictation: speak a message into the console's microphone
 
 ## Building
 
