@@ -2,6 +2,7 @@
 #include "settings.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "config.h"
 #include "util/json.h"
@@ -37,6 +38,9 @@ std::string Settings::toJson() const
 {
     json::Value v = json::Value::object();
     v.set("theme", json::Value::string(theme == Theme::Light ? "light" : theme == Theme::Amoled ? "amoled" : "dark"));
+    v.set("ui_scale", json::Value::number((int64_t)ui_scale));
+    v.set("text_scale", json::Value::number((int64_t)text_scale));
+    v.set("avatar_scale", json::Value::number((int64_t)avatar_scale));
     v.set("mouse", json::Value::boolean(mouse));
     v.set("mouse_hand", json::Value::string(mouse_hand == MouseHand::Left     ? "left"
                                             : mouse_hand == MouseHand::Either ? "either"
@@ -52,6 +56,14 @@ std::string Settings::toJson() const
     v.set("dict_fillers", json::Value::boolean(dict_fillers));
     v.set("dict_context", json::Value::boolean(dict_context));
     v.set("dict_gpu", json::Value::boolean(dict_gpu));
+    v.set("log_window", json::Value::number((int64_t)log_window));
+    {
+        // As strings: folder ids can be past what a JSON number keeps exactly.
+        json::Value folders = json::Value::array();
+        for (int64_t id : open_folders)
+            folders.push(json::Value::string(std::to_string(id)));
+        v.set("open_folders", std::move(folders));
+    }
     v.set("dict_language", json::Value::string(dict_language));
     v.set("sidebar_collapsed", json::Value::boolean(sidebar_collapsed));
     v.set("clock24", json::Value::boolean(clock24));
@@ -75,6 +87,15 @@ Settings Settings::fromJson(const std::string &text)
         s.theme = Theme::Light;
     else if (theme == "amoled")
         s.theme = Theme::Amoled;
+    auto scale = [&](const char *key, const auto &choices, int &out) {
+        // Only the sizes offered: anything else keeps 100%.
+        for (int c : choices)
+            if (kScaleOptions && v[key].isNumber() && v[key].asInt() == c)
+                out = c;
+    };
+    scale("ui_scale", kUiScales, s.ui_scale);
+    scale("text_scale", kTextScales, s.text_scale);
+    scale("avatar_scale", kAvatarScales, s.avatar_scale);
     if (v["mouse"].isBool())
         s.mouse = v["mouse"].asBool();
     std::string hand = v["mouse_hand"].str();
@@ -104,6 +125,11 @@ Settings Settings::fromJson(const std::string &text)
         s.dict_context = v["dict_context"].asBool();
     if (v["dict_gpu"].isBool())
         s.dict_gpu = v["dict_gpu"].asBool();
+    if (v["log_window"].isNumber())
+        s.log_window = (int)std::clamp<int64_t>(v["log_window"].asInt(), 0, 2);
+    for (const auto &f : v["open_folders"].items())
+        if (!f.str().empty() && s.open_folders.size() < 200)
+            s.open_folders.push_back(strtoll(f.str().c_str(), nullptr, 10));
     if (!v["dict_language"].str().empty())
         s.dict_language = v["dict_language"].str();
     if (v["sidebar_collapsed"].isBool())

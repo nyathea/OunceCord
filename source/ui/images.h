@@ -37,6 +37,7 @@ public:
     static constexpr int kMaxImageSide = 2048;
     // Decoded frames kept per animated GIF; longer GIFs play their start.
     static constexpr size_t kMaxAnimationBytes = 32u << 20;
+    static constexpr int kGifVideoSide = 400;  // MP4 "GIFs" are decoded this small
     static constexpr int kMaxDownloadsPerSecond = 15;
     static constexpr uint64_t kStaleMs = 2000;          // drop queued work not re-requested
     static constexpr uint64_t kFailRetryMs = 5 * 60 * 1000;
@@ -52,6 +53,8 @@ public:
     // when the image could not be loaded (it is retried later). Animated
     // GIFs return the frame to show now, so call this every frame.
     GLuint get(const std::string &path, bool *failed = nullptr);
+    // Its size in pixels, once loaded (false before).
+    bool size(const std::string &path, int &w, int &h);
     // Uploads finished images. Call once per frame on the GL thread.
     void update();
     // Paths starting with "local:" are read with this (on a worker thread)

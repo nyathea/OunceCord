@@ -38,6 +38,8 @@ constexpr int64_t kLateUs = 40'000;
 constexpr uint64_t kDropGapMs = 250;
 // The sound and the clock further apart than this (µs): jump, don't steer.
 constexpr int64_t kResyncUs = 300'000;
+// After a seek, frames further than this past the target are from before it.
+constexpr int64_t kStaleUs = 2'000'000;
 
 VideoDecoder *dec(void *p) { return (VideoDecoder *)p; }
 
@@ -581,9 +583,21 @@ void VideoPlayer::videoLoop(int64_t from_us)
     uint32_t reported = 0;
     // Whether a decoded frame is worth showing: after a seek target, and
     // not already late (unless nothing has been shown for a while).
+    // Seeking lands on the keyframe at or before the target, so until a
+    // frame near the target has come, ones well past it are left over from
+    // before the seek (the decoder can still hold some): shown, they'd hold
+    // the picture until the clock caught up with them.
+    bool settled = false;
     auto wanted = [&](int64_t pts) {
         if (pts + 1000 < from_us)
             return false;
+        if (!settled) {
+            if (pts > from_us + kStaleUs) {
+                m_dropped++;
+                return false;
+            }
+            settled = true;
+        }
         if (lateness(pts) > kLateUs && nowMs() - last_push < kDropGapMs) {
             m_dropped++;
             return false;
@@ -1036,6 +1050,13 @@ void VideoPlayer::update()
                 have = true;
             } else {
                 int64_t now = position();
+                // A frame from before a seek, far ahead of the ones behind
+                // it, would hold the picture: drop it.
+                while (m_ready.size() >= 2 && m_ready.front().pts_us > now + kStaleUs &&
+                       m_ready.back().pts_us < m_ready.front().pts_us) {
+                    m_spare.push_back(std::move(m_ready.front()));
+                    m_ready.pop_front();
+                }
                 // Skip frames that are already late, keep the newest due one.
                 while (m_ready.size() >= 2 && m_ready[1].pts_us <= now) {
                     m_spare.push_back(std::move(m_ready.front()));

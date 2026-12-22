@@ -6,6 +6,7 @@
 
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,7 @@
 
 #include "discord/auth.h"
 #include "discord/client.h"
+#include "discord/links.h"
 #include "discord/emotes.h"
 #include "discord/mentions.h"
 #include "discord/remoteauth.h"
@@ -55,6 +57,10 @@ private:
         bool enabled = true;
     };
 
+    // A server's banner tops its channel list, and scrolls away with it
+    // down to the usual header. 0 when it has none.
+    float channelBannerExtra() const;
+    float channelRowH() const;  // DMs are taller: a picture, the status and what they're up to
     struct ChannelRow {
         Snowflake id = 0;
         std::string label;
@@ -78,6 +84,11 @@ private:
         float w = 0, h = 0;  // display size in the list
         int src_w = 0, src_h = 0;  // original size (0 if unknown)
         bool spoiler = false;
+        mutable float top = -1;  // from the message's top, as last drawn (-1: not yet)
+        // In an embed card: where, from the text's top left (x from the text's left).
+        bool in_card = false;
+        float x = 0, y = 0;
+        std::string link;  // a video we can't play here (YouTube): opened as a link
     };
 
     struct ImageHit {
@@ -114,6 +125,11 @@ private:
             int spoiler = -1;
             int link = -1;       // index into links
             bool bold = false;   // headings
+            // A link to a channel or message in Discord, shown as a tag:
+            // the channel's icon, its name, and a speech bubble for a message.
+            const char *tag_icon = nullptr;
+            bool tag_message = false;
+            float inset = 0;  // where the text starts in it
             Color fg;
         };
         struct EmoteAt {
@@ -128,8 +144,10 @@ private:
         std::vector<EmoteAt> emote_at;
         std::vector<Rect> code_boxes, quote_bars;
         std::vector<SpanStyle> span_styles;
-        std::vector<std::string> links;  // URLs in the text, in order
+        // URLs in the text, in order. A mentioned person is "user:<id>:<name>".
+        std::vector<std::string> links;
         float text_h = 0;
+        mutable float text_top = -1;  // the text's offset from the message's top, as last drawn
         int spoilers = 0;
         bool mentions_me = false;  // drawn with a highlighted background
         bool can_reply = false;    // a sent, ordinary message
@@ -142,6 +160,14 @@ private:
             int row = 0;
         };
         std::vector<Chip> chips;
+        // Embed cards (link previews, bot embeds): boxes from the text's top
+        // left. Their words are in runs, their pictures in images.
+        struct Card {
+            Rect r;
+            Color bar;
+        };
+        std::vector<Card> cards;
+        float cards_h = 0;  // the room they take below the pictures
         // A thread started from this message, shown as a box under it.
         Snowflake thread_id = 0;
         std::string thread_name, thread_info;
@@ -163,9 +189,28 @@ private:
     std::vector<LinkHit> m_linkHits;  // links drawn this frame
     // Opens a web link in the system browser (the full one when running as
     // a title, else the Wi-Fi sign-in browser).
+    // Links to Discord's own servers, channels and messages go there in the
+    // app instead.
     void openLink(const std::string &url);
+    void openPlace(const discord::PlaceLink &p, bool fetched = false);
+    // Picks a channel's server and its row in the channel list. False if
+    // we aren't in its server.
+    bool showInSidebar(Snowflake channel, Snowflake also = 0);
+    // The channel a link in a message goes to, when it can be shown as a
+    // tag. Ones we don't know (archived threads) are looked up, once each.
+    Channel *linkedChannel(const discord::PlaceLink &p);
+    std::set<Snowflake> m_linkLookups;
+    uint32_t m_placeSeq = 0;      // the last place asked for, as looking it up takes a moment
+    Snowflake m_jumpMessage = 0;  // scroll to this message once it's loaded
+    bool m_jumpSelect = false;    // and highlight it, when on the controller
+    bool m_tapping = false;       // handling a tap on the touch screen
+    Snowflake m_flashMessage = 0;  // and light it up for a moment
+    uint64_t m_flashUntil = 0;
+    bool m_layoutNewer = false;   // the layout ends before the present (has_newer)
     // Lays out a message's text (markdown) into L.runs etc.
     void layoutText(MessageLayout &L, const Message &m, const std::string &content, bool system, float width);
+    // Lays out a message's embeds as cards from y (below its text and pictures).
+    void layoutEmbeds(MessageLayout &L, const Message &m, float y, float max_w);
     std::string spoilerKey(const MessageLayout &L, int spoiler) const;
     bool revealSpoilers(size_t layout);  // false if none were hidden
     // A focusable part of the highlighted message, picked with left/right.
@@ -176,6 +221,17 @@ private:
         bool operator==(const Part &o) const { return kind == o.kind && index == o.index; }
     };
     // Focusable things in the bar under the messages, picked with left/right.
+    // Pictures and videos attached to the draft show in a row inside the
+    // text box, above the text; it grows by this much to hold them.
+    float composeTrayH() const;
+    static constexpr float kTrayThumb = 108, kTrayGap = 14;
+    static constexpr size_t kMaxAttachments = 10;  // Discord's limit for a message
+    Rect trayThumbRect(size_t i) const;
+    Rect removeImageRect(size_t i) const;  // its x
+    int m_composeImage = 0;   // which thumbnail's x has the controller focus
+    float m_trayScroll = 0;   // the tray's row, when it's wider than the box
+    // A picture cropped to fill r (the middle of it, keeping its shape).
+    void drawImageCover(const std::string &path, Rect r, Shape shape);
     enum class ComposeItem { Attach, RemoveImage, Text, Mic, Emoji, Send, CancelReply };
     // Resolves names for mentions in a message (null: no message context).
     discord::MentionLookup mentionLookup(const Message *m);
@@ -206,6 +262,24 @@ private:
     // Selection. Guild index 0 is the direct messages list.
     int m_guildIndex = 0;
     float m_guildScroll = 0;
+    // The server bar's rows: Direct Messages, servers and folders (an open
+    // folder's servers follow it). guild is an m_guildIndex value, or -1 for
+    // a folder; folder indexes the client's guildFolders(), or -1.
+    struct BarItem {
+        int guild = -1;
+        int folder = -1;
+        bool inside = false;  // a server in an open folder
+        Snowflake dm = 0;     // a DM with unread pings, under Direct Messages
+    };
+    std::vector<BarItem> guildBarItems();
+    int guildBarSel(const std::vector<BarItem> &items);  // the highlighted row
+    std::set<int64_t> m_openFolders;
+    int64_t m_folderFocus = 0;    // a folder highlighted in the bar
+    Snowflake m_dmFocus = 0;      // or a pinging DM (also ended by moving off)
+    void openBarDm(Snowflake dm);
+    int m_folderFocusFrom = -1;   // m_guildIndex then (moving off it ends it)
+    void focusBarItem(const BarItem &it);
+    void toggleFolder(int64_t id);
     int m_channelIndex = 0;
     float m_channelScroll = 0;
     Snowflake m_openChannel = 0;
@@ -234,6 +308,13 @@ private:
     bool drawerWanted() const;  // collapsed, and the sidebar has the focus
     bool sidebarShown() const;  // can be seen and tapped now
     float chatX() const;        // where the chat starts
+    // Sizes picked in the settings: applies the interface's (per frame),
+    // and the chat's text and profile pictures.
+    void updateScale();
+    float textScale() const { return m_settings.text_scale / 100.0f; }
+    float msgAvatarR() const;  // an author's picture: radius, its centre's x,
+    float msgAvatarX() const;  // and where the text beside it starts
+    float msgTextX() const;
     Rect sidebarButtonRect() const;
     void toggleSidebar();
     void drawSidebarButton();
@@ -303,6 +384,7 @@ private:
     struct NavSpot {
         Part part;            // in a message
         ComposeItem item{};   // in the text box rows
+        int index = 0;        // which thumbnail, for ComposeItem::RemoveImage
         float x = 0;          // centre, on screen
         int row = 0;          // top to bottom within the message (or text box rows)
     };
@@ -313,11 +395,13 @@ private:
     struct NavKey {
         bool compose = false;
         ComposeItem item{};
+        int index = 0;
         Snowflake message = 0;
         Part part;
         bool operator==(const NavKey &o) const
         {
-            return compose == o.compose && (compose ? item == o.item : message == o.message && part == o.part);
+            return compose == o.compose &&
+                   (compose ? item == o.item && index == o.index : message == o.message && part == o.part);
         }
     };
     NavKey navKey() const;
@@ -331,6 +415,8 @@ private:
     void activatePart();
     std::vector<ComposeItem> composeItems();
     bool composeFocused(ComposeItem item) const;
+    bool trayFocused(size_t i) const;  // that thumbnail's x
+    bool trayTap(float x, float y);  // true when on the attachments (an x takes one off)
     bool stepCompose(int dir);  // along the focused row; false at either end
     void composeActivate(ComposeItem item);
     // The controller's focus: an animated gradient outline just outside
@@ -346,19 +432,46 @@ private:
         std::string name, username, avatar;
         Color color;
         bool bot = false, webhook = false;
+        bool partial = false;  // from a mention: filled in once the profile loads
     };
     bool m_profileOpen = false;
     Profile m_profile;
     float m_profileScroll = 0, m_profileContentH = 0;
+    // What can be highlighted on the card, top to bottom: badges (pressing
+    // one shows its name), links in the bio, then connections. Filled while drawing; y is from the top of the content.
+    struct ProfileLink {
+        std::string url;  // empty: nothing to open
+        std::vector<Rect> rects;  // one per line of text it's on
+        bool badge = false;
+    };
+    std::vector<ProfileLink> m_profileLinks;
+    int m_profileSel = -1;  // the highlighted one, -1 for none
+    // The badge that was pressed: shows its name for a moment, then fades out.
+    int m_profileTip = -1;
+    uint64_t m_profileTipUntil = 0;
+    static constexpr uint64_t kTipShownMs = 2000, kTipFadeMs = 400;  // shown: with the fade
+    void showProfileTip(int badge)
+    {
+        m_profileTip = badge;
+        m_profileTipUntil = m_frameTime + kTipShownMs;
+    }
+    void fadeProfileTip() { m_profileTipUntil = std::min(m_profileTipUntil, m_frameTime + kTipFadeMs); }
+    // Scrolling the card to the highlighted link.
+    bool m_profileGliding = false;
+    float m_profileGlideTo = 0, m_profileGlideAt = 0;  // where to, and where it has got
+    float profileScrollPos() const { return m_profileGliding ? m_profileGlideTo : m_profileScroll; }
+    bool profileLinkVisible(int i) const;  // once any glide is done
+    void handleProfileInput(u64 down, u64 held, u64 ignore);
     void openProfile(size_t layout);
+    void openProfileOf(Snowflake user, const std::string &name);  // name: until it's known better
+    void showProfile();  // m_profile, from the top
     Rect profileCardRect() const;
     void drawProfile();
     // Unsent text (and screenshot) per channel: the keyboard and the picker
     // fill it, (Y) or the send button sends it.
     struct Draft {
         std::string text;
-        bool has_image = false;
-        Album::Item image;
+        std::vector<Album::Item> images;  // attachments, in the order they'll be sent
         Snowflake reply_to = 0;  // message being replied to
         std::string reply_name;
     };
@@ -430,6 +543,11 @@ private:
     void startDictation(bool confirmed = false);  // confirmed: the download
     void updateDictation();  // per frame
     perf::Booster m_booster;
+    // Develop builds: the latest log lines in a corner, over everything.
+    // It only shows; taps and buttons go to what's under it.
+    void drawLogWindow();
+    uint64_t m_logSeen = 0;
+    std::vector<std::pair<std::string, bool>> m_logLines;  // wrapped; true: looks like an error
     void updateBoost();      // per frame: what needs faster clocks now
     void insertDictated(Snowflake channel, const std::string &text);
     // The last dictation put in a draft, for "scratch that" next time.
@@ -467,6 +585,12 @@ private:
     void toast(const std::string &msg, bool ok = true);
     void drawToast();
     int m_pickerIndex = 0;
+    // What's ticked, in the order it was (starting with what's attached
+    // already); (Y) or the Attach button makes it the draft's attachments.
+    std::vector<Album::Item> m_pickerChosen;
+    int pickerChosenAt(const Album::Item &it) const;  // its place in that, -1 if not ticked
+    void pickerConfirm();
+    Rect pickerAttachRect() const;
     float m_pickerScroll = 0;
     bool m_pickerScrollPending = false;
     u64 m_pickerRepeatKey = 0;
@@ -476,7 +600,8 @@ private:
     bool m_selActive = false;
     Snowflake m_selId = 0;
     size_t m_selHint = 0;           // its last known index, for pending messages without ids
-    bool m_selScrollPending = false;  // scroll it into view on the next draw
+    bool m_selScrollPending = false;
+    bool m_selScrollRetried = false;  // looked again for a part not drawn yet  // scroll it into view on the next draw
     uint64_t m_stickRepeatAt = 0;
 
     // Full-screen video player: plays the video while it downloads.
@@ -495,6 +620,31 @@ private:
     void updateVideo();  // per frame: advances the player
     void handleVideoInput(u64 down);
     void videoTap(float x, float y);
+    // Photos and videos fill the screen; their controls and text show for a
+    // moment after anything is done, then fade (tap to bring them back).
+    uint64_t m_mediaUiAt = 0;  // last activity; 0 hidden
+    void mediaActivity() { m_mediaUiAt = m_frameTime ? m_frameTime : 1; }
+    void hideMediaUi() { m_mediaUiAt = 0; }
+    float mediaUiAlpha(bool keep);  // keep: always shown (paused, loading...)
+    Rect videoPlayRect() const;     // the big play/pause button in the middle
+    Rect viewerCloseRect() const;
+    // Unread: a red pill with the mention count, its right edge at right;
+    // returns its width. And the white pill at a list's left edge.
+    float drawMentionBadge(float right, float cy, int count, Color behind);
+    void drawUnreadPill(float x, float cy, float h = 8);
+    // Per server: unread and mentions, worked out again only when read
+    // states or channels change (it checks every channel's permissions).
+    struct GuildUnread {
+        bool unread = false;
+        int mentions = 0;
+    };
+    std::unordered_map<Snowflake, GuildUnread> m_guildUnread;
+    uint32_t m_guildUnreadRead = ~0u, m_guildUnreadStructure = ~0u;
+    const GuildUnread &guildUnread(Guild &g);
+    Rect videoSaveRect() const;
+    void saveVideo();
+    // A round, see-through button with an icon, for the photo and video views.
+    void drawMediaButton(Rect r, const char *icon, float alpha);
     Rect videoBarRect() const;   // the seek bar
     Rect videoCloseRect() const;
     void drawVideo();
@@ -503,6 +653,21 @@ private:
     bool m_viewerOpen = false;
     std::vector<ImageBlock> m_viewerImages;  // the channel's images, oldest first
     size_t m_viewerIndex = 0;
+    // Zoom in the photo viewer: 1 fits the screen; pan moves the picture's
+    // centre from the screen's.
+    float m_viewZoom = 1, m_viewPanX = 0, m_viewPanY = 0;
+    bool m_pinching = false;
+    float m_pinchDist0 = 1, m_pinchZoom0 = 1, m_pinchX = 0, m_pinchY = 0;
+    float m_touchLastX = 0, m_mouseLastX = 0;
+    uint64_t m_lastTapAt = 0;
+    float m_lastTapX = 0, m_lastTapY = 0;
+    Rect viewerFitRect() const;  // the picture fitted to the screen, unzoomed
+    void viewerZoomAt(float zoom, float x, float y);
+    void viewerPan(float dx, float dy);
+    void viewerStep(int dir);
+    void resetViewerZoom();
+    // Touch while the photo or video viewer is open: never reaches what's under it.
+    void mediaTouch(const HidTouchScreenState &state, bool down);
 
     // Input repeat and touch.
     uint64_t m_repeatAt = 0;
@@ -551,7 +716,8 @@ private:
     enum class SettingRow {
         PageAppearance, PageTime, PageInput, PageDictation, PageExperimental, PageAbout, LogOut,
         DictSilence, DictCasual, DictFillers, DictContext, DictGpu, DictLanguage,
-        Theme, Clock, Date, Mouse, MouseHand, Touch, QrLogin, Videos, VideoCache, VideoCacheClear, Boost,
+        Theme, UiScale, TextScale, AvatarScale, Clock, Date, Mouse, MouseHand, Touch, QrLogin, Videos, VideoCache, VideoCacheClear, Boost,
+        LogWindow,  // develop builds: the log on screen
         SpeechModel, SpeechTest,  // develop builds: the dictation test
         Info,  // a line of the About page
     };
@@ -616,7 +782,6 @@ private:
     Draft *currentDraft();  // null when there is none
     bool draftHasContent(const Draft *d) const;
     Rect attachButtonRect() const;
-    Rect removeImageRect() const;  // the x on the attached screenshot
     std::vector<ComposeAction> composeActions();
     Rect composeMenuRect(size_t count) const;
     void openComposeMenu();
@@ -673,7 +838,7 @@ private:
     void moveSelection(int delta);
     void activate();
     void back();
-    void openChannel(Snowflake id);
+    void openChannel(Snowflake id, Snowflake message = 0);  // message: scrolled to it
 
     void rebuildRows();
     Snowflake currentGuildId() const;

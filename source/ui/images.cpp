@@ -17,6 +17,7 @@
 
 #include "discord/cdn.h"
 #include "discord/rest.h"
+#include "media/thumbnail.h"
 #include "net/http.h"
 #include "util/imageutil.h"
 #include "util/util.h"
@@ -101,10 +102,14 @@ static bool decodeImage(const std::string &data, std::vector<uint8_t> &out, int 
     return false;
 }
 
-// Decodes a still (PNG, JPEG) or animated (GIF) image into frames.
+// Decodes a still (PNG, JPEG) or animated (GIF) image into frames. MP4s
+// from GIF sites (Klipy has no GIF to fetch) play as GIFs too.
 static bool decodeAny(const std::string &data, std::vector<gif::Frame> &frames, int &w, int &h)
 {
     frames.clear();
+    if (data.size() > 12 && memcmp(data.data() + 4, "ftyp", 4) == 0)
+        return media::videoFrames(data, ImageCache::kGifVideoSide, ImageCache::kMaxAnimationBytes, 15, frames, w,
+                                  h);
     if (data.size() > 6 && memcmp(data.data(), "GIF8", 4) == 0) {
         gif::Image img;
         if (!gif::decode(data, img, ImageCache::kMaxAnimationBytes, ImageCache::kMaxImageSide))
@@ -214,6 +219,17 @@ void ImageCache::exit()
     m_entries.clear();
     m_textureCount = 0;
     m_textureBytes = 0;
+}
+
+bool ImageCache::size(const std::string &path, int &w, int &h)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_entries.find(path);
+    if (it == m_entries.end() || it->second.width <= 0 || it->second.height <= 0)
+        return false;
+    w = it->second.width;
+    h = it->second.height;
+    return true;
 }
 
 GLuint ImageCache::get(const std::string &path, bool *failed)

@@ -263,7 +263,7 @@ bool Renderer::init()
     eglSwapInterval(m_display, 1);
     eglQuerySurface(m_display, m_surface, EGL_WIDTH, &m_surfaceW);
     eglQuerySurface(m_display, m_surface, EGL_HEIGHT, &m_surfaceH);
-    m_scale = (float)m_surfaceH / kHeight;
+    m_scale = (float)m_surfaceH / height();
     logf("render: %s, surface %dx%d", (const char *)glGetString(GL_RENDERER), m_surfaceW,
          m_surfaceH);
 
@@ -544,6 +544,15 @@ const Renderer::Glyph *Renderer::glyph(uint32_t cp, int px)
     return &(m_glyphs[key] = g);
 }
 
+bool Renderer::setUiScale(float scale)
+{
+    if (scale == s_uiScale)
+        return false;
+    s_uiScale = scale;
+    m_scale = (float)m_surfaceH / height();
+    return true;
+}
+
 void Renderer::setOffsetX(float dx)
 {
     flush();
@@ -796,11 +805,16 @@ void Renderer::fillShape(Rect r, Shape shape, Color c)
 
 void Renderer::drawImage(GLuint tex, Rect r, Shape shape, Color tint)
 {
+    drawImagePart(tex, r, shape, 0, 0, 1, 1, tint);
+}
+
+void Renderer::drawImagePart(GLuint tex, Rect r, Shape shape, float u0, float v0, float u1, float v1, Color tint)
+{
     if (!tex)
         return;
     flush();  // images use their own program and texture
     float s = m_scale;
-    pushQuad(r.x * s, r.y * s, (r.x + r.w) * s, (r.y + r.h) * s, 0, 0, 1, 1, tint);
+    pushQuad(r.x * s, r.y * s, (r.x + r.w) * s, (r.y + r.h) * s, u0, v0, u1, v1, tint);
     glUseProgram(m_imageProgram);
     glUniform2f(m_uImgScreen, (float)m_surfaceW, (float)m_surfaceH);
     glUniform4f(m_uImgRect, r.x * s + m_offPx, r.y * s, r.w * s, r.h * s);

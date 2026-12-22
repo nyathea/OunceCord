@@ -8,12 +8,14 @@
 #include <cstring>
 #include <cstdio>
 
+#include "media/thumbnail.h"
 #include "config.h"
 #include "util/imageutil.h"
 #include "util/util.h"
 
 namespace {
 
+constexpr int kVideoThumbSide = 320;  // a still from a clip, at most this wide
 constexpr const char *kSdAlbum = "sdmc:/Nintendo/Album";
 
 bool readWhole(const std::string &path, std::string &out, uint64_t max)
@@ -73,6 +75,7 @@ void Album::listCaps(std::vector<Item> &out)
         Item it;
         it.caps = true;
         it.video = video;
+        it.sd = e.file_id.storage == CapsAlbumStorage_Sd;
         it.id = e.file_id;
         it.size = e.size;
         const CapsAlbumFileDateTime &dt = e.file_id.datetime;
@@ -133,9 +136,8 @@ void Album::listDir(const std::string &root, std::vector<Item> &out, int &skippe
                             continue;
                         }
                         it.path = dp + "/" + e->d_name;
-                        struct stat st{};
-                        if (stat(it.path.c_str(), &st) == 0)
-                            it.size = (uint64_t)st.st_size;
+                        it.sd = it.path.rfind("albumnand:", 0) != 0;  // albumsd: or sdmc:
+                        // (the size is looked up later, if it's needed)
                         it.key = "local:album/f/" + it.path;
                         out.push_back(std::move(it));
                     }
@@ -159,6 +161,60 @@ void Album::listDir(const std::string &root, std::vector<Item> &out, int &skippe
 }
 
 bool Album::refresh()
+{
+    if (m_thread.joinable())
+        m_thread.join();  // a background one: let it finish, then list now
+    m_running = false;
+    m_done = false;
+    std::vector<Item> items;
+    std::string error;
+    list(m_videos, items, error);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_items = std::move(items);
+    m_error = std::move(error);
+    m_listed = true;
+    index();
+    return !m_items.empty();
+}
+
+void Album::refreshAsync()
+{
+    if (m_running)
+        return;
+    if (m_thread.joinable())
+        m_thread.join();
+    m_running = true;
+    m_done = false;
+    const bool videos = m_videos;
+    m_thread = std::thread([this, videos] {
+        std::vector<Item> items;
+        std::string error;
+        const uint64_t start = nowMs();
+        list(videos, items, error);
+        logf("album: listed in %llu ms", (unsigned long long)(nowMs() - start));
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_found = std::move(items);
+        m_foundError = std::move(error);
+        m_done = true;
+        m_running = false;
+    });
+}
+
+bool Album::poll()
+{
+    if (!m_done)
+        return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_done = false;
+    m_items = std::move(m_found);
+    m_found.clear();
+    m_error = std::move(m_foundError);
+    m_listed = true;
+    index();
+    return true;
+}
+
+void Album::list(bool videos, std::vector<Item> &out, std::string &error)
 {
     std::vector<Item> caps, files;
     int skipped = 0;
@@ -192,30 +248,37 @@ bool Album::refresh()
         logf("album: skipped %d files with unexpected names, e.g. %s", skipped, example.c_str());
 
     // Merge: one entry per screenshot (date plus its id), preferring the
-    // album service's, which has a thumbnail API.
+    // album service's, which has a thumbnail API and knows the size.
     // A clip and a screenshot can share a time, so the kind is in the key.
     std::map<std::pair<uint64_t, bool>, Item> merged;
     for (auto &it : caps)
-        if (m_videos || !it.video)
+        if (videos || !it.video)
             merged.emplace(std::make_pair(it.date.sortKey(), it.video), std::move(it));
     for (auto &it : files)
-        if (m_videos || !it.video)
+        if (videos || !it.video)
             merged.emplace(std::make_pair(it.date.sortKey(), it.video), std::move(it));
-    std::vector<Item> items;
-    items.reserve(merged.size());
-    for (auto it = merged.rbegin(); it != merged.rend() && items.size() < kMaxItems; ++it)
-        items.push_back(std::move(it->second));
+    out.clear();
+    out.reserve(std::min(merged.size(), kMaxItems));
+    size_t stats = 0;
+    for (auto it = merged.rbegin(); it != merged.rend() && out.size() < kMaxItems; ++it) {
+        Item &item = it->second;
+        if (!item.caps) {
+            // Only files the service didn't list need their size looked up
+            // (one call each, which adds up over thousands).
+            struct stat st{};
+            if (stat(item.path.c_str(), &st) == 0)
+                item.size = (uint64_t)st.st_size;
+            stats++;
+        }
+        out.push_back(std::move(item));
+    }
 
-    m_error.clear();
-    if (items.empty())
-        m_error = m_videos ? "No screenshots or videos found in the album." : "No screenshots found in the album.";
-    size_t videos = std::count_if(items.begin(), items.end(), [](const Item &i) { return i.video; });
-    logf("album: %zu items in all, %zu of them videos (%zu from the album service)", items.size(), videos,
-         caps.size());
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_items = std::move(items);
-    index();
-    return !m_items.empty();
+    error.clear();
+    if (out.empty())
+        error = videos ? "No screenshots or videos found in the album." : "No screenshots found in the album.";
+    size_t clips = std::count_if(out.begin(), out.end(), [](const Item &i) { return i.video; });
+    logf("album: %zu items in all, %zu of them videos (%zu from the album service, %zu sizes looked up)", out.size(),
+         clips, caps.size(), stats);
 }
 
 void Album::index()
@@ -285,13 +348,62 @@ bool Album::loadThumbnail(const std::string &key, std::string &jpeg)
         jpeg.resize(64 * 1024);
         u64 size = 0;
         Result rc = capsaLoadAlbumFileThumbnail(&it.id, &size, jpeg.data(), jpeg.size());
-        if (R_FAILED(rc) || !size || size > jpeg.size())
+        if (R_SUCCEEDED(rc) && size && size <= jpeg.size()) {
+            jpeg.resize(size);
+            return true;
+        }
+        jpeg.clear();
+        if (!it.video)
             return false;
-        jpeg.resize(size);
-        return true;
+        // No preview from the service: a still from the clip itself, read
+        // through a movie stream (in whole blocks).
+        u64 stream = 0, total = 0;
+        rc = capsaOpenAlbumMovieStream(&stream, &it.id);
+        if (R_SUCCEEDED(rc))
+            rc = capsaGetAlbumMovieStreamSize(stream, &total);
+        bool ok = false;
+        if (R_SUCCEEDED(rc) && total) {
+            constexpr u64 kBlock = 0x40000;
+            std::vector<uint8_t> block(kBlock);
+            u64 block_at = ~0ull, block_got = 0;
+            auto read = [&](uint64_t off, uint8_t *buf, size_t n) {
+                while (n) {
+                    const u64 at = off / kBlock * kBlock;
+                    if (at != block_at) {
+                        block_got = 0;
+                        if (R_FAILED(capsaReadMovieDataFromAlbumMovieReadStream(stream, (s64)at, block.data(), kBlock,
+                                                                                &block_got)))
+                            return false;
+                        block_at = at;
+                    }
+                    const u64 in = off - at;
+                    if (in >= block_got)
+                        return false;
+                    const size_t take = (size_t)std::min<u64>(n, block_got - in);
+                    memcpy(buf, block.data() + in, take);
+                    buf += take;
+                    off += take;
+                    n -= take;
+                }
+                return true;
+            };
+            ok = media::videoThumbnail(read, total, kVideoThumbSide, jpeg);
+        }
+        if (stream)
+            capsaCloseAlbumMovieStream(stream);
+        return ok;
     }
-    if (it.video)
-        return false;  // only the album service has previews of clips
+    if (it.video) {
+        FILE *f = fopen(it.path.c_str(), "rb");
+        if (!f)
+            return false;
+        auto read = [f](uint64_t off, uint8_t *buf, size_t n) {
+            return fseeko(f, (off_t)off, SEEK_SET) == 0 && fread(buf, 1, n, f) == n;
+        };
+        bool ok = it.size && media::videoThumbnail(read, it.size, kVideoThumbSide, jpeg);
+        fclose(f);
+        return ok;
+    }
     std::string file;
     if (!readWhole(it.path, file, it.saved ? (64u << 20) : kMaxFileBytes))
         return false;
@@ -308,6 +420,13 @@ static std::string megabytes(uint64_t bytes)
     char buf[32];
     snprintf(buf, sizeof(buf), "%.1f MB", bytes / 1048576.0);
     return buf;
+}
+
+void Album::counts(int &system, int &sd) const
+{
+    system = sd = 0;
+    for (const Item &it : m_items)
+        (it.sd ? sd : system)++;
 }
 
 bool Album::loadFile(const Item &item, std::string &jpeg, std::string &error, uint64_t max_bytes)
@@ -388,6 +507,10 @@ bool Album::loadFile(const Item &item, std::string &jpeg, std::string &error, ui
 
 void Album::exit()
 {
+    if (m_thread.joinable())
+        m_thread.join();
+    m_running = false;
+    m_done = false;
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_capsOk)
         capsaExit();

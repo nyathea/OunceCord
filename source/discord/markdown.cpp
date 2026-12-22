@@ -354,7 +354,16 @@ void parseInline(std::string_view text, std::vector<Span> &out, int &spoilers)
     parseRange(ctx, text, 0, -1, {});
 }
 
-std::string plainText(std::string_view content)
+// A codepoint past U+FFFF as UTF-8 (what the link marks are).
+static void appendMark(std::string &out, uint32_t cp)
+{
+    out += (char)(0xF0 | (cp >> 18));
+    out += (char)(0x80 | ((cp >> 12) & 63));
+    out += (char)(0x80 | ((cp >> 6) & 63));
+    out += (char)(0x80 | (cp & 63));
+}
+
+static std::string toPlainText(std::string_view content, uint32_t first_mark, std::vector<std::string> *urls)
 {
     Document doc = parse(content);
     std::string out;
@@ -363,7 +372,20 @@ std::string plainText(std::string_view content)
             out += ' ';
         if (!line.bullet.empty())
             out += line.bullet + " ";
+        std::string open;  // the link being written: one can have several spans
+        auto setLink = [&](const std::string &url) {
+            if (!urls || url == open)
+                return;
+            if (!open.empty())
+                appendMark(out, first_mark);
+            open = url;
+            if (open.empty())
+                return;
+            urls->push_back(open);
+            appendMark(out, first_mark + (uint32_t)urls->size());
+        };
         for (const Span &s : line.spans) {
+            setLink((s.style & Link) && !(s.style & Spoiler) ? s.url : std::string());
             if (s.style & Spoiler) {
                 if (out.size() < 3 || out.compare(out.size() - 3, 3, "\xE2\x96\x88") != 0)
                     out += "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88";  // U+2588 x3
@@ -372,8 +394,16 @@ std::string plainText(std::string_view content)
             for (char c : s.text)
                 out += c == '\n' ? ' ' : c;
         }
+        setLink({});
     }
     return out;
+}
+
+std::string plainText(std::string_view content) { return toPlainText(content, 0, nullptr); }
+
+std::string plainTextLinks(std::string_view content, uint32_t first_mark, std::vector<std::string> &urls)
+{
+    return toPlainText(content, first_mark, &urls);
 }
 
 Document parse(std::string_view content)

@@ -4,11 +4,16 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // Logs to sdmc:/switch/OunceCord/log.txt (thread-safe). Never logs tokens.
 void logInit(const char *path);
 void logExit();
 void logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+// The latest lines logged, oldest first, for the on-screen log of develop
+// builds. Fills out and updates seen only when there's something newer than
+// seen (start it at 0).
+bool logRecent(uint64_t &seen, std::vector<std::string> &out);
 
 std::string base64Encode(const void *data, size_t size);
 inline std::string base64Encode(std::string_view s) { return base64Encode(s.data(), s.size()); }

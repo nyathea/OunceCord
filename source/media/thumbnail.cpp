@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: MIT
+#include "media/thumbnail.h"
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+#include <turbojpeg.h>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+}
+
+#include "util/util.h"
+
+namespace media {
+
+namespace {
+
+struct Reader {
+    const ReadAt *read;
+    uint64_t size, pos = 0;
+
+    static int readPacket(void *opaque, uint8_t *buf, int n)
+    {
+        auto *r = (Reader *)opaque;
+        if (r->pos >= r->size)
+            return AVERROR_EOF;
+        size_t want = (size_t)std::min<uint64_t>((uint64_t)n, r->size - r->pos);
+        if (!(*r->read)(r->pos, buf, want))
+            return AVERROR(EIO);
+        r->pos += want;
+        return (int)want;
+    }
+    static int64_t seek(void *opaque, int64_t offset, int whence)
+    {
+        auto *r = (Reader *)opaque;
+        switch (whence & ~AVSEEK_FORCE) {
+        case AVSEEK_SIZE: return (int64_t)r->size;
+        case SEEK_SET: break;
+        case SEEK_CUR: offset += (int64_t)r->pos; break;
+        case SEEK_END: offset += (int64_t)r->size; break;
+        default: return -1;
+        }
+        if (offset < 0 || (uint64_t)offset > r->size)
+            return -1;
+        r->pos = (uint64_t)offset;
+        return offset;
+    }
+};
+
+// A decoded frame (8-bit YUV, planar or NV12) as RGB, shrunk to fit max_side.
+bool toRgb(const AVFrame *f, int max_side, std::vector<uint8_t> &rgb, int &w, int &h)
+{
+    const bool nv12 = f->format == AV_PIX_FMT_NV12;
+    const bool full = f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_YUVJ422P ||
+                      f->format == AV_PIX_FMT_YUVJ444P || f->color_range == AVCOL_RANGE_JPEG;
+    int sx = 1, sy = 1;  // chroma subsampling
+    switch (f->format) {
+    case AV_PIX_FMT_YUV420P: case AV_PIX_FMT_YUVJ420P: case AV_PIX_FMT_NV12: sx = sy = 2; break;
+    case AV_PIX_FMT_YUV422P: case AV_PIX_FMT_YUVJ422P: sx = 2; break;
+    case AV_PIX_FMT_YUV444P: case AV_PIX_FMT_YUVJ444P: break;
+    default: return false;  // 10-bit and others: no thumbnail
+    }
+    const int step = std::max(1, (std::max(f->width, f->height) + max_side - 1) / max_side);
+    w = f->width / step;
+    h = f->height / step;
+    if (w <= 0 || h <= 0)
+        return false;
+    // BT.709 for HD, BT.601 for smaller.
+    const bool hd = f->colorspace == AVCOL_SPC_BT709 || (f->colorspace == AVCOL_SPC_UNSPECIFIED && f->height >= 720);
+    const float kr = hd ? 1.5748f : 1.402f, kgu = hd ? 0.1873f : 0.344f, kgv = hd ? 0.4681f : 0.714f,
+                kb = hd ? 1.8556f : 1.772f;
+    rgb.resize((size_t)w * h * 3);
+    for (int y = 0; y < h; y++) {
+        const int py = y * step;
+        const uint8_t *yl = f->data[0] + (size_t)py * f->linesize[0];
+        const uint8_t *ul = f->data[1] + (size_t)(py / sy) * f->linesize[1];
+        const uint8_t *vl = nv12 ? nullptr : f->data[2] + (size_t)(py / sy) * f->linesize[2];
+        uint8_t *out = &rgb[(size_t)y * w * 3];
+        for (int x = 0; x < w; x++) {
+            const int px = x * step;
+            float Y = yl[px], U, V;
+            if (nv12) {
+                U = ul[(px / 2) * 2];
+                V = ul[(px / 2) * 2 + 1];
+            } else {
+                U = ul[px / sx];
+                V = vl[px / sx];
+            }
+            if (!full) {
+                Y = (Y - 16) * (255.0f / 219);
+                U = (U - 128) * (255.0f / 224);
+                V = (V - 128) * (255.0f / 224);
+            } else {
+                U -= 128;
+                V -= 128;
+            }
+            auto clamp = [](float v) { return (uint8_t)std::clamp(v + 0.5f, 0.0f, 255.0f); };
+            out[x * 3] = clamp(Y + kr * V);
+            out[x * 3 + 1] = clamp(Y - kgu * U - kgv * V);
+            out[x * 3 + 2] = clamp(Y + kb * U);
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool videoThumbnail(const ReadAt &read, uint64_t size, int max_side, std::string &jpeg)
+{
+    Reader rd{&read, size};
+    constexpr int kBuf = 64 * 1024;
+    auto *buf = (uint8_t *)av_malloc(kBuf);
+    AVIOContext *io = buf ? avio_alloc_context(buf, kBuf, 0, &rd, &Reader::readPacket, nullptr, &Reader::seek) : nullptr;
+    AVFormatContext *fmt = avformat_alloc_context();
+    AVCodecContext *dec = nullptr;
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    bool ok = false;
+    std::vector<uint8_t> rgb;
+    int w = 0, h = 0;
+    do {
+        if (!io || !fmt || !pkt || !frame)
+            break;
+        fmt->pb = io;
+        fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+        if (avformat_open_input(&fmt, nullptr, nullptr, nullptr) < 0) {
+            fmt = nullptr;  // freed by avformat_open_input
+            break;
+        }
+        const AVCodec *codec = nullptr;
+        const int stream = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
+        if (stream < 0 || !codec)
+            break;
+        dec = avcodec_alloc_context3(codec);
+        if (!dec || avcodec_parameters_to_context(dec, fmt->streams[stream]->codecpar) < 0)
+            break;
+        dec->thread_count = 1;
+        dec->skip_frame = AVDISCARD_NONKEY;  // only the first keyframe is wanted
+        if (avcodec_open2(dec, codec, nullptr) < 0)
+            break;
+        bool got = false;
+        for (int packets = 0; !got && packets < 300 && av_read_frame(fmt, pkt) >= 0; packets++) {
+            if (pkt->stream_index == stream && avcodec_send_packet(dec, pkt) >= 0)
+                got = avcodec_receive_frame(dec, frame) >= 0;
+            av_packet_unref(pkt);
+        }
+        if (!got && avcodec_send_packet(dec, nullptr) >= 0)  // what it held back
+            got = avcodec_receive_frame(dec, frame) >= 0;
+        if (!got || !toRgb(frame, max_side, rgb, w, h))
+            break;
+        tjhandle tj = tjInitCompress();
+        unsigned char *out = nullptr;
+        unsigned long out_size = 0;
+        if (tj && tjCompress2(tj, rgb.data(), w, 0, h, TJPF_RGB, &out, &out_size, TJSAMP_420, 80, 0) == 0) {
+            jpeg.assign((const char *)out, out_size);
+            ok = true;
+        }
+        tjFree(out);
+        if (tj)
+            tjDestroy(tj);
+    } while (false);
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&dec);
+    if (fmt)
+        avformat_close_input(&fmt);
+    if (io) {
+        av_freep(&io->buffer);
+        avio_context_free(&io);
+    } else {
+        av_free(buf);
+    }
+    if (!ok)
+        logf("thumbnail: couldn't make one for a video");
+    return ok;
+}
+
+bool videoFrames(std::string_view data, int max_side, size_t max_bytes, int min_delay_ms,
+                 std::vector<gif::Frame> &frames, int &w, int &h)
+{
+    frames.clear();
+    ReadAt read = [&](uint64_t offset, uint8_t *buf, size_t n) {
+        memcpy(buf, data.data() + offset, n);
+        return true;
+    };
+    Reader rd{&read, data.size()};
+    constexpr int kBuf = 64 * 1024;
+    auto *buf = (uint8_t *)av_malloc(kBuf);
+    AVIOContext *io = buf ? avio_alloc_context(buf, kBuf, 0, &rd, &Reader::readPacket, nullptr, &Reader::seek) : nullptr;
+    AVFormatContext *fmt = avformat_alloc_context();
+    AVCodecContext *dec = nullptr;
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    std::vector<uint8_t> rgb;
+    size_t bytes = 0;
+    double last_kept = -1, end_time = 0;
+    bool full = false;
+    do {
+        if (!io || !fmt || !pkt || !frame)
+            break;
+        fmt->pb = io;
+        fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+        if (avformat_open_input(&fmt, nullptr, nullptr, nullptr) < 0) {
+            fmt = nullptr;  // freed by avformat_open_input
+            break;
+        }
+        const AVCodec *codec = nullptr;
+        const int stream = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
+        if (stream < 0 || !codec)
+            break;
+        const AVRational tb = fmt->streams[stream]->time_base;
+        dec = avcodec_alloc_context3(codec);
+        if (!dec || avcodec_parameters_to_context(dec, fmt->streams[stream]->codecpar) < 0)
+            break;
+        dec->thread_count = 2;
+        if (avcodec_open2(dec, codec, nullptr) < 0)
+            break;
+        // Keeps a frame if it's far enough past the last one kept; the last
+        // kept frame's delay becomes the gap to it.
+        auto take = [&]() {
+            double t = frame->best_effort_timestamp == AV_NOPTS_VALUE
+                           ? (last_kept < 0 ? 0 : last_kept + min_delay_ms / 1000.0)
+                           : frame->best_effort_timestamp * av_q2d(tb);
+            double dur = frame->duration > 0 ? frame->duration * av_q2d(tb) : 0.04;
+            end_time = std::max(end_time, t + dur);
+            if (last_kept >= 0 && (t - last_kept) * 1000 < min_delay_ms)
+                return;
+            int fw = 0, fh = 0;
+            if (!toRgb(frame, max_side, rgb, fw, fh))
+                return;
+            if (frames.empty()) {
+                w = fw;
+                h = fh;
+            } else if (fw != w || fh != h) {
+                return;  // changed size midway: skip
+            }
+            const size_t size = (size_t)w * h * 4;
+            if (bytes + size > max_bytes) {
+                full = true;
+                return;
+            }
+            if (!frames.empty())
+                frames.back().delay_ms = std::max(10, (int)((t - last_kept) * 1000 + 0.5));
+            gif::Frame f;
+            f.rgba.resize(size);
+            for (size_t i = 0, n = (size_t)w * h; i < n; i++) {
+                f.rgba[i * 4] = rgb[i * 3];
+                f.rgba[i * 4 + 1] = rgb[i * 3 + 1];
+                f.rgba[i * 4 + 2] = rgb[i * 3 + 2];
+                f.rgba[i * 4 + 3] = 255;
+            }
+            f.delay_ms = min_delay_ms;
+            frames.push_back(std::move(f));
+            bytes += size;
+            last_kept = t;
+        };
+        while (!full && av_read_frame(fmt, pkt) >= 0) {
+            if (pkt->stream_index == stream && avcodec_send_packet(dec, pkt) >= 0)
+                while (!full && avcodec_receive_frame(dec, frame) >= 0)
+                    take();
+            av_packet_unref(pkt);
+        }
+        if (!full && avcodec_send_packet(dec, nullptr) >= 0)  // what it held back
+            while (!full && avcodec_receive_frame(dec, frame) >= 0)
+                take();
+        // The last frame lasts until the video ends.
+        if (!frames.empty() && !full && end_time > last_kept)
+            frames.back().delay_ms = std::max(10, (int)((end_time - last_kept) * 1000 + 0.5));
+    } while (false);
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&dec);
+    if (fmt)
+        avformat_close_input(&fmt);
+    if (io) {
+        av_freep(&io->buffer);
+        avio_context_free(&io);
+    } else {
+        av_free(buf);
+    }
+    if (frames.empty()) {
+        logf("thumbnail: couldn't decode a GIF video");
+        return false;
+    }
+    return true;
+}
+
+}  // namespace media

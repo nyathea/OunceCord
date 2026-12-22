@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,11 @@ struct ChannelMessages {
     bool loading = false;
     bool loaded = false;
     bool reached_start = false;  // no older messages left
+    // Showing a stretch of history around an old message: there are newer
+    // ones after the last, not loaded yet.
+    bool has_newer = false;
+    bool missed = false;   // a new message came in meanwhile (it isn't in the list)
+    uint64_t request = 0;  // the page being loaded; answers to earlier ones are dropped
     uint64_t older_retry_at = 0;  // backoff after a failed page load
     uint64_t reload_at = 0;       // earliest manual reload
     std::string error;
@@ -46,7 +52,7 @@ struct ForumPosts {
 // Someone's status and what they're doing, from presence updates.
 struct Presence {
     std::string status;    // "online", "idle", "dnd" or "offline"
-    std::string custom;    // custom status text (with its emoji)
+    std::string custom;    // custom status text, with its emoji (a server's as <:name:id>)
     std::string activity;  // "Playing Minecraft", "Listening to Spotify"...
 };
 
@@ -84,6 +90,16 @@ public:
     const User &me() const { return m_me; }
 
     std::vector<Guild> &guilds() { return m_guilds; }
+    // The server list as the user arranged it in Discord: folders, and lone
+    // servers (id 0), top to bottom. guilds() is kept in the same order.
+    struct GuildFolder {
+        int64_t id = 0;  // 0: a single server, not in a folder
+        std::string name;
+        uint32_t color = 0;
+        bool has_color = false;
+        std::vector<Snowflake> guilds;
+    };
+    const std::vector<GuildFolder> &guildFolders() const { return m_folders; }
     std::vector<Channel> &dms() { return m_dms; }
     Guild *findGuild(Snowflake id);
     Channel *findChannel(Snowflake id);
@@ -105,6 +121,15 @@ public:
     ChannelMessages &messages(Snowflake channel_id) { return m_messages[channel_id]; }
     void loadMessages(Snowflake channel_id);  // latest page, if not loaded
     void loadOlder(Snowflake channel_id);
+    // The messages around one, replacing what's loaded; loadNewer then goes
+    // on towards the present. The latest page is loaded if that fails.
+    void loadAround(Snowflake channel_id, Snowflake message_id);
+    void loadNewer(Snowflake channel_id);
+    // Back to the latest messages, when looking at older ones (has_newer).
+    void jumpToLatest(Snowflake channel_id);
+    // Looks up a channel we don't have (like an archived thread) and adds
+    // it. done(false): it doesn't exist or we can't see it.
+    void fetchChannel(Snowflake channel_id, std::function<void(bool ok)> done);
     // Refetches the latest page; ignored while on cooldown unless forced.
     void reloadMessages(Snowflake channel_id, bool force = false);
     // Bumped on every READY or RESUMED, so the UI can refresh what it shows
@@ -120,7 +145,8 @@ public:
     int uploadsInFlight() const { return m_uploads; }
     // Sends a message, with a file when upload is given (content may then be empty).
     // reply_to: the message this replies to (0 for none).
-    void sendMessage(Snowflake channel_id, const std::string &content, const Upload *upload = nullptr,
+    // With any files in uploads, sent together as the message's attachments.
+    void sendMessage(Snowflake channel_id, const std::string &content, const std::vector<Upload> &uploads = {},
                      Snowflake reply_to = 0);
     // Adds our reaction with this emoji, or takes it away if we already reacted.
     void toggleReaction(Snowflake channel_id, Snowflake message_id, const Reaction &reaction);
@@ -132,6 +158,12 @@ public:
     // Someone's presence, or null while unknown. When it isn't known it is
     // asked for (through guild_id, else a server we share with them).
     const Presence *presenceOf(Snowflake user_id, Snowflake guild_id, const UserProfile *profile = nullptr);
+    // What we've heard already (READY's friends, updates), without asking.
+    const Presence *knownPresence(Snowflake user_id) const
+    {
+        auto it = m_presences.find(user_id);
+        return it == m_presences.end() ? nullptr : &it->second;
+    }
     // Whether we may send this server's emote in channel ch (null: anywhere):
     // without Nitro only the channel's own server's non-animated emotes;
     // role-locked and unavailable ones never.
@@ -143,6 +175,27 @@ public:
     void joinVoice(Snowflake channel_id);
     void leaveVoice();
     void setVoiceMuted(bool muted);
+    // Unread messages and mentions, from READY's read states, kept up to date
+    // by new messages and acks (ours and other devices').
+    // A channel with messages past the last one read (text, voice chat,
+    // announcements and DMs only; not muted ones unless mentions > 0).
+    bool unread(const Channel &c);
+    int mentions(Snowflake channel_id) const
+    {
+        auto it = m_readStates.find(channel_id);
+        return it == m_readStates.end() ? 0 : it->second.mentions;
+    }
+    bool guildUnread(Guild &g);  // any unmuted channel we can see
+    int guildMentions(Guild &g);
+    int dmMentions();            // all DMs' together
+    bool muted(const Channel &c);
+    bool guildMuted(Snowflake guild_id);
+    // Marks a channel read up to message_id (its latest): tells Discord, at
+    // most once a second per channel.
+    void ack(Snowflake channel_id, Snowflake message_id);
+    // Bumped when anything unread changes.
+    uint32_t readVersion() const { return m_readVersion; }
+
     // Shows "is typing..." to others; sent at most every 8 seconds a channel.
     void sendTyping(Snowflake channel_id);
     // Our status: "online", "idle", "dnd" or "invisible". Sent now when
@@ -202,8 +255,28 @@ private:
     uint32_t m_connectionCount = 0;
     User m_me;
     std::vector<Guild> m_guilds;
+    struct ReadState {
+        Snowflake last_read = 0;
+        int mentions = 0;
+    };
+    std::unordered_map<Snowflake, ReadState> m_readStates;
+    std::unordered_map<Snowflake, uint64_t> m_lastAck;  // when we last told Discord
+    std::unordered_map<Snowflake, Snowflake> m_ackPending;  // waiting out that second
+    uint32_t m_readVersion = 0;
+    // Mutes: servers (DMs under 0), and channels or categories by id.
+    std::set<Snowflake> m_mutedGuilds, m_mutedChannels;
+    void readGuildSettings(const json::Value &entry);
+    bool mentionsMe(const json::Value &d);
+    std::vector<GuildFolder> m_folderSettings;  // from the user's settings
+    std::vector<GuildFolder> m_folders;         // those, for the servers we have
+    bool m_haveFolderSettings = false;
+    // Reads guild_folders from the settings protobuf (base64); false if it
+    // has none.
+    bool readSettingsProto(const std::string &base64);
+    void applyGuildOrder();
     std::vector<Channel> m_dms;
     std::map<Snowflake, ChannelMessages> m_messages;
+    uint64_t m_lastRequest = 0;  // numbers ChannelMessages::request
     std::map<Snowflake, ForumPosts> m_forums;
     std::map<Snowflake, std::vector<std::pair<Snowflake, Typing>>> m_typing;
     std::map<Snowflake, std::set<Snowflake>> m_subscribed;  // guild -> channels

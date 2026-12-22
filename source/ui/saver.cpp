@@ -111,12 +111,24 @@ void Saver::worker()
                    false);
             continue;
         }
+        // Videos too: MP4/MOV ("ftyp" box first) and WebM (an EBML header).
+        bool video = false;
+        if (ext.empty() && res.body.size() >= 12) {
+            const std::string_view b(res.body);
+            if (b.substr(4, 4) == "ftyp") {
+                ext = b.substr(8, 2) == "qt" ? "mov" : "mp4";
+                video = true;
+            } else if (b.substr(0, 4) == std::string_view("\x1a\x45\xdf\xa3", 4)) {
+                ext = "webm";
+                video = true;
+            }
+        }
         if (ext.empty()) {
-            finish("That isn't a picture OunceCord can save.", false);
+            finish("That isn't a picture or video OunceCord can save.", false);
             continue;
         }
-        if (res.body.size() > kMaxBytes) {
-            finish("That picture is too big to save.", false);
+        if (res.body.size() > (video ? kMaxVideoBytes : kMaxBytes)) {
+            finish(video ? "That video is too big to save." : "That picture is too big to save.", false);
             continue;
         }
 

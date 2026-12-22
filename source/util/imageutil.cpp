@@ -39,6 +39,8 @@ std::string contentTypeForName(std::string_view name)
         return "video/mp4";
     if (ext == "mov")
         return "video/quicktime";
+    if (ext == "webm")
+        return "video/webm";
     return "";
 }
 

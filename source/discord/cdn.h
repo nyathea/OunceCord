@@ -19,6 +19,8 @@ std::string avatarPath(const User &u, int size = 64);
 std::string animatedPath(const std::string &path);
 // Empty when the server has no icon.
 std::string guildIconPath(const Guild &g, int size = 128);
+// The server's banner (16:9), empty if it has none.
+std::string guildBannerPath(const Guild &g, int size = 480);
 // Group DM icon, or the other person's avatar for a 1:1 DM. Empty if none.
 std::string dmIconPath(const Channel &c, int size = 64);
 

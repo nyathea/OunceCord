@@ -39,9 +39,13 @@ struct Rect {
 class Renderer {
 public:
     static constexpr float kWidth = 1280, kHeight = 720;
-    // The UI's logical size.
-    static constexpr float width() { return kWidth; }
-    static constexpr float height() { return kHeight; }
+    // The UI's logical size: 1280x720 at 100%, less when it's scaled up.
+    static float width() { return kWidth / s_uiScale; }
+    static float height() { return kHeight / s_uiScale; }
+    // Scales everything drawn (1: 100%) by changing the logical size. Only
+    // between frames. True if it changed.
+    bool setUiScale(float scale);
+    static float uiScale() { return s_uiScale; }
     // Shifts everything drawn after it across by dx (logical units), for
     // sliding a panel in. Reset each frame.
     void setOffsetX(float dx);
@@ -102,6 +106,9 @@ public:
     // Draws an RGBA texture into r, masked to a circle or a squircle
     // (superellipse) with an antialiased edge.
     void drawImage(GLuint tex, Rect r, Shape shape, Color tint = Color(255, 255, 255));
+    // Only the part of the texture from (u0, v0) to (u1, v1), 0-1 across it.
+    void drawImagePart(GLuint tex, Rect r, Shape shape, float u0, float v0, float u1, float v1,
+                       Color tint = Color(255, 255, 255));
     // Draws a video frame from NV12 textures (R8 luma, RG8 chroma at half size).
     void drawNv12(GLuint y_tex, GLuint uv_tex, Rect r, bool bt709);
     // Fills r with a solid colour in the given shape.
@@ -128,7 +135,8 @@ private:
     EGLContext m_context = EGL_NO_CONTEXT;
     EGLSurface m_surface = EGL_NO_SURFACE;
     int m_surfaceW = 1280, m_surfaceH = 720;
-    float m_scale = 1;
+    float m_scale = 1;  // physical px per logical px
+    static inline float s_uiScale = 1;
     float m_offPx = 0;
     void offsetVerts();
 

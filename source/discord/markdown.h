@@ -61,4 +61,9 @@ void parseInline(std::string_view text, std::vector<Span> &out, int &spoilers);
 // Spoilers become a row of blocks so they stay hidden.
 std::string plainText(std::string_view content);
 
+// The same, but keeping track of links: each one's text is wrapped in
+// zero-width codepoints, first_mark + 1 + its index in urls (which it's
+// added to) before and first_mark after.
+std::string plainTextLinks(std::string_view content, uint32_t first_mark, std::vector<std::string> &urls);
+
 }  // namespace discord::md

@@ -22,19 +22,19 @@ constexpr const char *kApiBase = "/api/v9";
 constexpr const char *kGatewayHost = "gateway.discord.gg";
 
 // Client identity. OunceCord presents itself like the official desktop
-// client (as Paicord does). The version fields default to Paicord's macOS
-// profile; when Discord's builds move on they can be updated without a
+// client (as Paicord does). The version fields default to the macOS desktop
+// client's (stable 0.0.429, December 2026); when Discord's builds move on they can be updated without a
 // rebuild through sdmc:/switch/OunceCord/identity.json, e.g.
-//   {"client_version": "0.0.398", "client_build_number": 575562}
+//   {"client_version": "0.0.429", "client_build_number": 698700}
 // Keep them consistent with each other, and don't run another client with
 // different properties on the same session.
 struct Identity {
-    std::string client_version = "0.0.398";
-    std::string electron_version = "37.6.0";
-    std::string chrome_version = "138.0.7204.251";
-    std::string os_version = "24.5.0";
-    int64_t client_build_number = 575562;
-    int64_t native_build_number = 85861;
+    std::string client_version = "0.0.429";
+    std::string electron_version = "44.13.2";
+    std::string chrome_version = "152.0.7977.169";
+    std::string os_version = "15.8.2";  // macOS's own version number
+    int64_t client_build_number = 698700;
+    int64_t native_build_number = 101988;
 
     std::string locale;    // "en-US"
     std::string timezone;  // "Europe/London"

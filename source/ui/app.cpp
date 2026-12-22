@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 
 #include "config.h"
 #include "settings.h"
@@ -17,6 +18,7 @@
 #include "util/assets.h"
 #include "util/keymap.h"
 #include "util/sysinfo.h"
+#include "util/datefmt.h"
 #include "util/util.h"
 
 namespace {
@@ -121,7 +123,7 @@ constexpr float kInputBoxH = 40;
 constexpr float kReplyBarH = 28;  // "Replying to" strip above the text box
 constexpr float kChipH = 26, kChipGap = 6, kChipEmoji = 18;
 // Messages: avatar radius, its centre and the text column, from the pane's left edge.
-constexpr float kMsgAvatarR = 22, kMsgAvatarX = 38, kMsgTextX = 74;
+constexpr float kMsgAvatarR = 22;  // at 100%
 constexpr float kUserPanelH = 56;
 constexpr float kVoicePanelH = 60;  // call status above the user panel
 // How far the focus outline reaches outside what it surrounds (gap 2,
@@ -199,6 +201,7 @@ std::string initials(const std::string &name)
 bool App::init()
 {
     m_settings = Settings::load();
+    m_openFolders.insert(m_settings.open_folders.begin(), m_settings.open_folders.end());
     col::applyTheme(m_settings.theme);
     if (!m_r.init())
         return false;
@@ -228,8 +231,8 @@ bool App::init()
     hidInitializeTouchScreen();
     hidInitializeKeyboard();  // a USB keyboard types into the message box
 #if defined(__SWITCH2__)
-    // The pointer area matches the UI's logical space.
-    Result prc = padPointerInitialize(&m_pointer, (s32)Renderer::width(), (s32)Renderer::height());
+    // The pointer area is the UI's logical space at 100%.
+    Result prc = padPointerInitialize(&m_pointer, (s32)Renderer::kWidth, (s32)Renderer::kHeight);
     m_pointerReady = R_SUCCEEDED(prc);
     if (!m_pointerReady)
         logf("app: padPointerInitialize failed 0x%x; mouse mode unavailable", prc);
@@ -301,6 +304,31 @@ void App::trackPlace()
         logf("app: couldn't save the last channel");
 }
 
+bool App::showInSidebar(Snowflake channel, Snowflake also)
+{
+    Channel *c = m_client.findChannel(channel);
+    if (!c)
+        return false;
+    const Snowflake guild = c->guild_id, parent = c->isThread() ? c->parent_id : 0;
+    int guild_index = guild ? -1 : 0;
+    auto &guilds = m_client.guilds();
+    for (size_t i = 0; guild && i < guilds.size(); i++)
+        if (guilds[i].id == guild)
+            guild_index = (int)i + 1;
+    if (guild_index < 0)
+        return false;
+    m_guildIndex = guild_index;
+    rebuildRows();
+    // Highlight its row: the channel itself, else the channel or forum it's in.
+    for (Snowflake want : {channel, parent, also})
+        for (size_t i = 0; want && i < m_rows.size(); i++)
+            if (m_rows[i].id == want && m_rows[i].selectable()) {
+                m_channelIndex = (int)i;
+                return true;
+            }
+    return true;
+}
+
 void App::restorePlace()
 {
     uint64_t now = nowMs();
@@ -326,30 +354,8 @@ void App::restorePlace()
     if (!c)
         return;
 
-    int guild_index = 0;
-    if (c->guild_id) {
-        guild_index = -1;
-        auto &guilds = m_client.guilds();
-        for (size_t i = 0; i < guilds.size(); i++)
-            if (guilds[i].id == c->guild_id)
-                guild_index = (int)i + 1;
-        if (guild_index < 0)
-            return;
-    }
-    m_guildIndex = guild_index;
-    rebuildRows();
-    // Highlight its row: the channel itself, else the channel or forum it's in.
-    for (Snowflake want : {c->id, c->isThread() ? c->parent_id : 0, p.ret}) {
-        bool found = false;
-        for (size_t i = 0; want && i < m_rows.size(); i++)
-            if (m_rows[i].id == want && m_rows[i].selectable()) {
-                m_channelIndex = (int)i;
-                found = true;
-                break;
-            }
-        if (found)
-            break;
-    }
+    if (!showInSidebar(c->id, p.ret))
+        return;
     Snowflake id = c->id;
     openChannel(id);
     if (!m_openChannel && !m_openForum)
@@ -404,6 +410,9 @@ void App::startClient()
     m_remoteStarted = false;
     m_loginError.clear();
     m_screen = Screen::Main;
+    // Look through the album now, so the picker opens with it ready.
+    m_album.setVideos(m_settings.videos);
+    m_album.refreshAsync();
     m_pane = Pane::Guilds;
     m_guildIndex = 0;
     m_channelIndex = 0;
@@ -781,8 +790,95 @@ void App::openMessageMenu(size_t layout, Rect anchor)
     m_composeMenuIndex = 0;
 }
 
+Channel *App::linkedChannel(const discord::PlaceLink &p)
+{
+    if (!p.channel)
+        return nullptr;
+    Channel *c = m_client.findChannel(p.channel);
+    if (!c && p.guild && m_client.findGuild(p.guild) && m_linkLookups.size() < 200 &&
+        m_linkLookups.insert(p.channel).second)
+        m_client.fetchChannel(p.channel, [this](bool ok) {
+            if (ok)
+                m_layoutVersion = ~0u;  // its name is known now
+        });
+    return c && m_client.canView(*c) ? c : nullptr;
+}
+
+void App::openPlace(const discord::PlaceLink &p, bool fetched)
+{
+    const uint32_t seq = fetched ? m_placeSeq : ++m_placeSeq;
+    if (!fetched)
+        m_jumpSelect = !m_tapping && !m_mouseMode;
+    if (p.guild && !m_client.findGuild(p.guild)) {
+        toast("You're not in that server.", false);
+        return;
+    }
+    auto toChannelList = [&] {
+        m_profileOpen = false;
+        m_pane = Pane::Channels;
+        m_channelsEntered = true;
+        m_panelFocus = PanelFocus::None;
+        m_composeFocus = false;
+    };
+    if (!p.channel) {
+        // The server itself.
+        auto &guilds = m_client.guilds();
+        for (size_t i = 0; i < guilds.size(); i++)
+            if (guilds[i].id == p.guild)
+                m_guildIndex = (int)i + 1;
+        rebuildRows();
+        toChannelList();
+        logf("app: link to a server");
+        return;
+    }
+    Channel *c = m_client.findChannel(p.channel);
+    if (!c && !fetched) {
+        // Maybe an archived thread or post, which Discord doesn't list.
+        m_client.fetchChannel(p.channel, [this, p, seq](bool) {
+            if (seq == m_placeSeq && m_screen == Screen::Main)
+                openPlace(p, true);
+        });
+        return;
+    }
+    if (!c || !m_client.canView(*c)) {
+        toast("You don't have access to that channel.", false);
+        return;
+    }
+    const Snowflake parent = c->isThread() ? c->parent_id : 0;
+    const bool opens = c->isText() || c->isForum();
+    if (!showInSidebar(p.channel)) {
+        toast("You're not in that server.", false);
+        return;
+    }
+    if (!opens) {
+        toChannelList();  // voice: its row is picked, joining is up to them
+        return;
+    }
+    openChannel(p.channel, p.message);
+    if (m_openChannel == p.channel && parent && !m_openForum)
+        if (Channel *pc = m_client.findChannel(parent); pc && pc->isText())
+            m_threadReturn = parent;  // B goes to the thread's channel
+    if (m_openChannel && m_openForum)
+        m_client.loadForum(m_openForum);  // for B back to the posts
+    m_profileOpen = false;
+    m_panelFocus = PanelFocus::None;
+    m_pane = Pane::Messages;
+    logf("app: link to a %s", p.message ? "message" : "channel");
+}
+
 void App::openLink(const std::string &link)
 {
+    if (link.rfind("user:", 0) == 0) {
+        // A mention (never a typed link: those start with http).
+        size_t colon = link.find(':', 5);
+        openProfileOf(strtoull(link.c_str() + 5, nullptr, 10),
+                      colon == std::string::npos ? std::string() : link.substr(colon + 1));
+        return;
+    }
+    if (discord::PlaceLink place; discord::parsePlaceLink(link, place)) {
+        openPlace(place);
+        return;
+    }
     // Only web pages; a bare "example.com" gets https.
     std::string url = link;
     if (url.find("://") == std::string::npos)
@@ -829,7 +925,7 @@ App::Draft *App::currentDraft()
 
 bool App::draftHasContent(const Draft *d) const
 {
-    return d && (d->has_image || d->text.find_first_not_of(" \n") != std::string::npos);
+    return d && (!d->images.empty() || d->text.find_first_not_of(" \n") != std::string::npos);
 }
 
 Rect App::attachButtonRect() const
@@ -838,10 +934,47 @@ Rect App::attachButtonRect() const
     return {in.x + 4, in.y + in.h - 36, 32, 32};
 }
 
-Rect App::removeImageRect() const
+float App::composeTrayH() const
+{
+    auto it = m_drafts.find(m_openChannel);
+    return it != m_drafts.end() && !it->second.images.empty() ? 12 + kTrayThumb + 4 : 0;
+}
+
+void App::drawImageCover(const std::string &path, Rect r, Shape shape)
+{
+    GLuint tex = m_images.get(path);
+    int w = 0, h = 0;
+    if (!tex || !m_images.size(path, w, h) || r.w <= 0 || r.h <= 0) {
+        if (tex)
+            m_r.drawImage(tex, r, shape);
+        return;
+    }
+    const float img = (float)w / h, box = r.w / r.h;
+    float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+    if (img > box) {  // wider: cut the sides
+        const float keep = box / img;
+        u0 = (1 - keep) / 2;
+        u1 = u0 + keep;
+    } else {
+        const float keep = img / box;
+        v0 = (1 - keep) / 2;
+        v1 = v0 + keep;
+    }
+    m_r.drawImagePart(tex, r, shape, u0, v0, u1, v1);
+}
+
+Rect App::trayThumbRect(size_t i) const
 {
     Rect in = inputBoxRect();
-    return {in.x + 42 + 53 + 1, in.y + in.h - 31, 22, 22};
+    return {in.x + 12 + i * (kTrayThumb + kTrayGap) - m_trayScroll, in.y + 12, kTrayThumb, kTrayThumb};
+}
+
+Rect App::removeImageRect(size_t i) const
+{
+    // An x inside the thumbnail's top right corner.
+    Rect t = trayThumbRect(i);
+    const float cx = t.x + t.w - 17, cy = t.y + 17;
+    return {cx - 14, cy - 14, 28, 28};
 }
 
 std::vector<App::ComposeAction> App::composeActions()
@@ -875,7 +1008,7 @@ std::vector<App::ComposeAction> App::composeActions()
     Draft *d = currentDraft();
     if (d && !d->text.empty())
         a.push_back(ComposeAction::Clear);
-    if (d && d->has_image)
+    if (d && !d->images.empty())
         a.push_back(ComposeAction::Remove);
     if (d && d->reply_to)
         a.push_back(ComposeAction::CancelReply);
@@ -1226,7 +1359,7 @@ bool App::handleDictationInput(u64 down)
         return true;
     }
     using S = speech::Dictation::State;
-    const u64 stop = HidNpadButton_A | HidNpadButton_B | HidNpadButton_StickR;
+    const u64 stop = HidNpadButton_A | HidNpadButton_B;
     switch (m_dictation.state()) {
     case S::Listening:
         if (down & stop)
@@ -1723,7 +1856,7 @@ std::vector<App::NavSpot> App::messageSpots(size_t li) const
     if (li >= m_layout.size())
         return spots;
     const MessageLayout &L = m_layout[li];
-    const float vx = chatX(), tx = vx + kMsgTextX;
+    const float vx = chatX(), tx = vx + msgTextX();
     auto add = [&](Part p, float x, int row) {
         NavSpot n;
         n.part = p;
@@ -1734,7 +1867,7 @@ std::vector<App::NavSpot> App::messageSpots(size_t li) const
     // The top row: avatar, the message itself, then its "..." button on
     // the right.
     if (L.show_header)
-        add({PartKind::Avatar}, vx + kMsgAvatarX, 0);
+        add({PartKind::Avatar}, vx + msgAvatarX(), 0);
     add({}, tx + 100, 0);
     if (L.id && L.can_reply)
         add({PartKind::More}, Renderer::width() - 34, 0);
@@ -1779,19 +1912,30 @@ std::vector<App::NavSpot> App::composeSpots()
     for (ComposeItem item : composeItems()) {
         NavSpot n;
         n.item = item;
-        n.row = 1;
+        n.row = 2;  // rows: "Replying to", the attachments, then the text line
         Rect r{};
         switch (item) {
         case ComposeItem::CancelReply: r = cancelReplyRect(); n.row = 0; break;
         case ComposeItem::Attach: r = attachButtonRect(); break;
-        case ComposeItem::RemoveImage: r = removeImageRect(); break;
+        case ComposeItem::RemoveImage: {
+            // One for each thumbnail's x.
+            Draft *d = currentDraft();
+            for (size_t i = 0; d && i < d->images.size(); i++) {
+                Rect th = trayThumbRect(i);
+                NavSpot t = n;
+                t.row = 1;
+                t.index = (int)i;
+                t.x = th.x + th.w / 2;
+                spots.push_back(t);
+            }
+            continue;
+        }
         case ComposeItem::Mic: r = micButtonRect(); break;
         case ComposeItem::Emoji: r = emojiButtonRect(); break;
         case ComposeItem::Send: r = sendButtonRect(); break;
         case ComposeItem::Text: {
             // Where the typed text starts, a little in.
-            Draft *d = currentDraft();
-            Rect a = d && d->has_image ? removeImageRect() : attachButtonRect();
+            Rect a = attachButtonRect();
             r = {a.x + a.w + 10, 0, 200, 0};
             break;
         }
@@ -1807,6 +1951,7 @@ App::NavKey App::navKey() const
     NavKey k;
     k.compose = m_composeFocus;
     k.item = m_composeSel;
+    k.index = m_composeSel == ComposeItem::RemoveImage ? m_composeImage : 0;
     int sel = selectedIndex();
     k.message = sel >= 0 ? m_layout[sel].id : 0;
     k.part = m_selPart;
@@ -1817,7 +1962,7 @@ float App::focusX()
 {
     if (m_composeFocus) {
         for (const auto &n : composeSpots())
-            if (n.item == m_composeSel)
+            if (n.item == m_composeSel && (n.item != ComposeItem::RemoveImage || n.index == m_composeImage))
                 return n.x;
     } else if (int sel = selectedIndex(); sel >= 0) {
         for (const auto &n : messageSpots((size_t)sel))
@@ -1828,7 +1973,7 @@ float App::focusX()
     for (const auto &n : composeSpots())
         if (n.item == ComposeItem::Text)
             return n.x;
-    return chatX() + kMsgTextX + 100;
+    return chatX() + msgTextX() + 100;
 }
 
 int App::newestVisibleMessage() const
@@ -1878,36 +2023,43 @@ void App::moveSpatial(int dir)
         else
             selectMessageAt(li, {});
     };
+    // The text box's rows that have something: 0 "Replying to", 1 the
+    // attachments, 2 the text line.
+    auto composeRows = [&] {
+        std::set<int> rows;
+        for (const auto &c : composeSpots())
+            rows.insert(c.row);
+        return rows;
+    };
+    // Into the row, or the first one below it that has something.
     auto enterCompose = [&](int row) {
         auto spots = composeSpots();
+        auto rows = composeRows();
+        auto at = rows.lower_bound(row);
+        if (at == rows.end())
+            return false;
         NavSpot n;
-        bool has_row0 = false;
-        for (const auto &c : spots)
-            has_row0 |= c.row == 0;
-        if (row == 0 && !has_row0)
-            row = 1;
-        if (!land(spots, row, n))
+        if (!land(spots, *at, n))
             return false;
         if (m_selActive)
             clearMessageSelection();
         m_composeFocus = true;
         m_composeSel = n.item;
+        m_composeImage = n.index;
         return true;
     };
 
     if (m_composeFocus) {
-        int row = 1;
+        int row = 2;
         for (const auto &c : composeSpots())
-            if (c.item == m_composeSel)
+            if (c.item == m_composeSel && (c.item != ComposeItem::RemoveImage || c.index == m_composeImage))
                 row = c.row;
-        bool has_row0 = false;
-        for (const auto &c : composeSpots())
-            has_row0 |= c.row == 0;
+        auto rows = composeRows();
         if (dir > 0) {
-            if (row == 0)
-                enterCompose(1);
-        } else if (row == 1 && has_row0) {
-            enterCompose(0);  // up to "Replying to"
+            if (auto next = rows.upper_bound(row); next != rows.end())
+                enterCompose(*next);
+        } else if (auto it = rows.find(row); it != rows.end() && it != rows.begin()) {
+            enterCompose(*std::prev(it));  // up to the attachments or "Replying to"
         } else if (int li = newestVisibleMessage(); li >= 0) {
             enterMessage(li, true);
         }
@@ -1935,6 +2087,8 @@ void App::moveSpatial(int dir)
                 enterMessage(sel - 1, true);
         } else if (sel + 1 < (int)m_layout.size()) {
             enterMessage(sel + 1, false);
+        } else if (m_layoutNewer) {
+            // More messages are on their way.
         } else if (!enterCompose(0)) {
             clearMessageSelection();  // back to following the newest
         }
@@ -2006,7 +2160,7 @@ std::vector<App::ComposeItem> App::composeItems()
         return items;
     Draft *d = currentDraft();
     items.push_back(ComposeItem::Attach);
-    if (d && d->has_image)
+    if (d && !d->images.empty())
         items.push_back(ComposeItem::RemoveImage);
     items.push_back(ComposeItem::Text);
     items.push_back(ComposeItem::Mic);
@@ -2023,16 +2177,36 @@ bool App::composeFocused(ComposeItem item) const
            m_composeSel == item;
 }
 
+bool App::trayTap(float x, float y)
+{
+    Draft *d = currentDraft();
+    if (!d || d->images.empty() || y >= inputBoxRect().y + composeTrayH())
+        return false;
+    for (size_t i = 0; i < d->images.size(); i++)
+        if (removeImageRect(i).contains(x, y)) {
+            d->images.erase(d->images.begin() + i);
+            return true;
+        }
+    return true;  // the tray, but not an x
+}
+
+bool App::trayFocused(size_t i) const
+{
+    return composeFocused(ComposeItem::RemoveImage) && m_composeImage == (int)i;
+}
+
 bool App::stepCompose(int dir)
 {
     auto spots = composeSpots();
     for (size_t i = 0; i < spots.size(); i++) {
-        if (spots[i].item != m_composeSel)
+        if (spots[i].item != m_composeSel ||
+            (spots[i].item == ComposeItem::RemoveImage && spots[i].index != m_composeImage))
             continue;
         int to = stepInRow(spots, i, dir);
         if (to < 0)
             return false;
         m_composeSel = spots[to].item;
+        m_composeImage = spots[to].index;
         m_navX = spots[to].x;
         m_navAt = navKey();
         m_navValid = true;
@@ -2048,9 +2222,13 @@ void App::composeActivate(ComposeItem item)
     switch (item) {
     case ComposeItem::Attach: openPicker(); break;
     case ComposeItem::RemoveImage:
-        if (d)
-            d->has_image = false;
-        m_composeSel = ComposeItem::Attach;
+        if (d && m_composeImage >= 0 && (size_t)m_composeImage < d->images.size()) {
+            d->images.erase(d->images.begin() + m_composeImage);
+            if (d->images.empty())
+                m_composeSel = ComposeItem::Attach;
+            else
+                m_composeImage = std::min(m_composeImage, (int)d->images.size() - 1);  // the next one along
+        }
         break;
     case ComposeItem::Text: composeMessage(); break;
     case ComposeItem::Mic: toggleDictation(); break;
@@ -2124,9 +2302,170 @@ void App::openProfile(size_t li)
     m_profile.color = L.author_color;
     m_profile.bot = L.bot;
     m_profile.webhook = L.webhook;
+    showProfile();
+}
+
+void App::openProfileOf(Snowflake user, const std::string &name)
+{
+    Channel *ch = m_client.findChannel(m_openChannel);
+    const Guild *g = ch && ch->guild_id ? m_client.findGuild(ch->guild_id) : nullptr;
+    m_profile = {};
+    m_profile.id = user;
+    m_profile.guild = ch ? ch->guild_id : 0;
+    m_profile.name = name;
+    m_profile.partial = true;
+    uint32_t color = g ? g->colorFor(user) : 0;
+    m_profile.color = color ? Color::hex(color) : col::bright;
+    // What's known already: from the server's member list, else the DM.
+    const User *u = nullptr;
+    if (const Member *mem = g ? g->member(user) : nullptr; mem && mem->user.id)
+        u = &mem->user;
+    if (user == m_client.me().id)
+        u = &m_client.me();
+    if (ch && !u)
+        for (const User &r : ch->recipients)
+            if (r.id == user)
+                u = &r;
+    if (u) {
+        m_profile.name = g ? g->nameFor(*u) : u->displayName();
+        m_profile.username = u->username;
+        m_profile.avatar = discord::cdn::avatarPath(*u);
+        m_profile.bot = u->bot;
+    }
+    showProfile();
+}
+
+void App::showProfile()
+{
     m_profileOpen = true;
     m_profileScroll = 0;
     m_profileContentH = 0;
+    m_profileLinks.clear();
+    m_profileSel = m_profileTip = -1;
+    m_profileGliding = false;
+}
+
+constexpr float kProfileFooterH = 36;
+
+bool App::profileLinkVisible(int i) const
+{
+    if (i < 0 || (size_t)i >= m_profileLinks.size() || m_profileLinks[i].rects.empty())
+        return false;
+    const auto &rects = m_profileLinks[i].rects;
+    const float pos = profileScrollPos();
+    return rects.front().y >= pos && rects.back().y + rects.back().h <= pos + profileCardRect().h - kProfileFooterH;
+}
+
+void App::handleProfileInput(u64 down, u64 held, u64 ignore)
+{
+    if (down)
+        fadeProfileTip();
+    if ((down & HidNpadButton_A) && profileLinkVisible(m_profileSel)) {
+        if (m_profileLinks[m_profileSel].badge)
+            showProfileTip(m_profileSel);
+        // A connection without a web page: nothing to open.
+        if (!m_profileLinks[m_profileSel].url.empty())
+            openLink(m_profileLinks[m_profileSel].url);
+        return;
+    }
+    if (down & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_X)) {
+        m_profileOpen = false;
+        return;
+    }
+    const float view_h = profileCardRect().h - kProfileFooterH;
+    const float max = std::max(0.0f, m_profileContentH - view_h);
+    const int count = (int)m_profileLinks.size();
+    // A glide ends when something else (a finger, the wheel) scrolls.
+    if (m_profileGliding && m_profileScroll != m_profileGlideAt)
+        m_profileGliding = false;
+    const float pos = profileScrollPos();
+
+    // D-pad/left stick: with links, moves the highlight, and the card glides
+    // to keep it in the middle (past the first or last one, to that end).
+    // Without any, scrolls in steps.
+    const u64 kUp = HidNpadButton_Up | HidNpadButton_StickLUp, kDown = HidNpadButton_Down | HidNpadButton_StickLDown;
+    float scroll_by = 0;
+    if (held & (kUp | kDown)) {
+        const bool repeat = (held & m_repeatKey) != 0;
+        if (!repeat || m_frameTime >= m_repeatAt) {
+            const int dir = (held & kUp) ? -1 : 1;
+            if (!count) {
+                scroll_by = dir * 48.0f;
+            } else {
+                int next;
+                if (profileLinkVisible(m_profileSel)) {
+                    next = m_profileSel + dir;
+                    // The badges are one row: up/down leave it.
+                    if (m_profileLinks[m_profileSel].badge)
+                        while (next >= 0 && next < count && m_profileLinks[next].badge)
+                            next += dir;
+                } else if (dir > 0) {
+                    // Scrolled away from it: start from what's on screen.
+                    for (next = 0; next < count && m_profileLinks[next].rects.front().y < pos;)
+                        next++;
+                } else {
+                    for (next = count - 1; next >= 0; next--) {
+                        const Rect &r = m_profileLinks[next].rects.back();
+                        if (r.y + r.h <= pos + view_h)
+                            break;
+                    }
+                }
+                if (dir < 0)  // up into the badges: the first one
+                    while (next > 0 && m_profileLinks[next].badge)
+                        next--;
+                float to = dir > 0 ? max : 0;
+                if (next >= 0 && next < count) {
+                    // The view follows the highlight, keeping it in the middle
+                    // (as far as the ends allow).
+                    const Rect &first = m_profileLinks[next].rects.front(), &last = m_profileLinks[next].rects.back();
+                    m_profileSel = next;
+                    to = (first.y + last.y + last.h) / 2 - view_h / 2;
+                    if (m_profileLinks[next].badge)
+                        to = 0;  // the top of the card, with the banner in view
+                }
+                m_profileGlideTo = std::clamp(to, 0.0f, max);
+                m_profileGliding = true;
+                m_profileScroller.stop();
+            }
+            m_repeatAt = m_frameTime + (!repeat ? 300 : count ? 140 : 60);
+            m_repeatKey = held & (kUp | kDown);
+        }
+    } else {
+        m_repeatKey = 0;
+    }
+    // Left/right: between links on the same line.
+    const int side = (down & (HidNpadButton_Right | HidNpadButton_StickLRight))  ? 1
+                     : (down & (HidNpadButton_Left | HidNpadButton_StickLLeft)) ? -1
+                                                                                : 0;
+    if (int to = m_profileSel + side; side && profileLinkVisible(m_profileSel) && profileLinkVisible(to)) {
+        const Rect &from = side > 0 ? m_profileLinks[m_profileSel].rects.back() : m_profileLinks[m_profileSel].rects.front();
+        const Rect &there = side > 0 ? m_profileLinks[to].rects.front() : m_profileLinks[to].rects.back();
+        if (std::abs(from.y - there.y) < 1)
+            m_profileSel = to;
+    }
+    // ZL/ZR scroll by pages, the right stick smoothly.
+    if (down & HidNpadButton_ZL)
+        scroll_by -= 400;
+    if (down & HidNpadButton_ZR)
+        scroll_by += 400;
+    HidAnalogStickState rs = padGetStickPos(&m_pad, 1);
+    if (!(ignore & HidNpadButton_StickR) && std::abs(rs.y) > 6000)
+        scroll_by -= rs.y / 32767.0f * 14;
+    if (scroll_by != 0) {
+        // Controller scrolling stops at the ends (no rubber band).
+        m_profileGliding = false;
+        m_profileScroll = std::clamp(m_profileScroll + scroll_by, std::min(m_profileScroll, 0.0f),
+                                     std::max(m_profileScroll, max));
+        m_profileScroller.stop();
+    }
+    if (m_profileGliding) {
+        m_profileScroll += (m_profileGlideTo - m_profileScroll) * (1 - std::exp(-m_frameDt * 18));
+        if (std::abs(m_profileGlideTo - m_profileScroll) < 0.5f) {
+            m_profileScroll = m_profileGlideTo;
+            m_profileGliding = false;
+        }
+        m_profileGlideAt = m_profileScroll;
+    }
 }
 
 Rect App::profileCardRect() const
@@ -2142,6 +2481,15 @@ void App::drawProfile()
     bool failed = false;
     const discord::UserProfile *p =
         m_profile.webhook ? nullptr : m_client.profile(m_profile.id, m_profile.guild, &failed);
+    if (p && m_profile.partial) {
+        m_profile.partial = false;
+        if (p->user.id) {
+            m_profile.name = !p->nick.empty() ? p->nick : p->user.displayName();
+            m_profile.username = p->user.username;
+            m_profile.avatar = discord::cdn::avatarPath(p->user);
+            m_profile.bot = p->user.bot;
+        }
+    }
 
     // Nitro profile colours tint the card.
     Color card = col::bg_channels, panel = col::bg_panel;
@@ -2151,7 +2499,7 @@ void App::drawProfile()
         panel = mixColor(col::bg_panel, theme, 0.2f);
     }
     m_r.fillRoundRect(c, 12, card);
-    const float footer = 36;
+    const float footer = kProfileFooterH;
     Rect view{c.x, c.y, c.w, c.h - footer};
     m_profileScroller.update(m_profileScroll, 0.0f, std::max(0.0f, m_profileContentH - view.h), view.h, m_frameDt);
     m_r.pushClip(view);
@@ -2207,7 +2555,17 @@ void App::drawProfile()
         drawStatusDot(sx, sy, sr, status, card);
     }
 
-    // Badges, right of the avatar.
+    m_profileLinks.clear();
+    // Adds a place to press for a link; true when it's highlighted or pointed at.
+    auto linkRect = [&](int i, Rect r) {
+        m_profileLinks[i].rects.push_back({r.x, r.y - top, r.w, r.h});
+        return (i == m_profileSel && !m_mouseMode) || (hovering(r) && hovering(view));
+    };
+
+    // Badges, right of the avatar. The pressed one's name is drawn last,
+    // over everything else.
+    Rect tip_at{};
+    std::string tip;
     if (p && !p->badges.empty()) {
         float bx = c.x + c.w - pad, by = y + 10;
         Rect box{0, by - 4, 0, 30};
@@ -2223,6 +2581,15 @@ void App::drawProfile()
             for (const auto &b : p->badges) {
                 if (b.icon.empty())
                     continue;
+                m_profileLinks.push_back({{}, {}, true});
+                const int i = (int)m_profileLinks.size() - 1;
+                const bool lit = linkRect(i, {x - 2, by - 4, 26, 30});
+                if (i == m_profileTip && m_frameTime < m_profileTipUntil) {
+                    tip_at = {x, by, 22, 22};
+                    tip = b.description.empty() ? b.id : b.description;
+                }
+                if (lit && !m_mouseMode)
+                    drawFocusRing({x - 1, by - 1, 24, 24}, 6);
                 if (GLuint t = m_images.get(b.icon))
                     m_r.drawImage(t, {x, by, 22, 22}, Shape::Rect);
                 x += 26;
@@ -2258,8 +2625,9 @@ void App::drawProfile()
     }
     // Their custom status, wrapped to the card's width.
     if (presence && !presence->custom.empty()) {
-        for (const auto &line : m_r.wrapText(presence->custom, 14, inner)) {
-            m_r.drawText(c.x + pad, y, line, 14, col::text);
+        discord::EmoteText et = discord::extractEmotes(presence->custom, Renderer::kInlineFirst, Renderer::kInlineLast);
+        for (const auto &line : m_r.wrapText(et.text, 14, inner)) {
+            drawEmoteText(c.x + pad, y, et, line, 14, col::text);
             y += m_r.lineHeight(14);
         }
         y += 4;
@@ -2301,11 +2669,15 @@ void App::drawProfile()
             gap();
             heading("ABOUT ME");
             // Markup stripped line by line (bios keep their line breaks).
+            // Links are wrapped in marks, to find them after wrapping.
             std::string bio;
+            std::vector<std::string> urls;
             for (size_t at = 0; at <= p->bio.size();) {
                 size_t nl = p->bio.find('\n', at);
                 std::string part = p->bio.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
-                bio += (at ? "\n" : "") + discord::md::plainText(part);
+                for (size_t k; (k = part.find('\xF4')) != std::string::npos;)
+                    part.replace(k, std::min<size_t>(4, part.size() - k), "?");  // our marks' range, typed in
+                bio += (at ? "\n" : "") + discord::md::plainTextLinks(part, Renderer::kMarkFirst, urls);
                 if (nl == std::string::npos)
                     break;
                 at = nl + 1;
@@ -2315,11 +2687,49 @@ void App::drawProfile()
                 discord::resolveMentions(bio, mentionLookup(nullptr), false).text, Renderer::kInlineFirst,
                 Renderer::kInlineLast);
             auto lines = m_r.wrapText(et.text, 14, pw);
+            const int first_link = (int)m_profileLinks.size();  // the badges come before
+            if (draw)
+                for (const auto &url : urls)
+                    m_profileLinks.push_back({url, {}});
+            int link = -1;  // carries over to the next line when a link wraps
             for (const auto &line : lines) {
-                if (draw)
-                    drawEmoteText(px, y, et, line, 14, col::text);
+                float x = px;
+                size_t seg = 0;
+                auto piece = [&](size_t end) {
+                    if (!draw || end <= seg)
+                        return;
+                    std::string_view s = std::string_view(line).substr(seg, end - seg);
+                    if (link < 0) {
+                        x += drawEmoteText(x, y, et, s, 14, col::text);
+                        return;
+                    }
+                    float w = m_r.measureText(s, 14);
+                    if (linkRect(first_link + link, {x - 2, y - 2, w + 4, m_r.lineHeight(14) + 2})) {
+                        if (!m_mouseMode)
+                            drawFocusRing({x - 3, y - 1, w + 6, m_r.lineHeight(14)}, 4);
+                        m_r.fillRect({x, y + m_r.ascent(14) + 2, w, 1.5f}, col::link);
+                    }
+                    x += drawEmoteText(x, y, et, s, 14, col::link);
+                };
+                for (size_t i = 0; i < line.size();) {
+                    size_t start = i;
+                    uint32_t cp = utf8Next(line, i);
+                    if (cp < Renderer::kMarkFirst || cp > Renderer::kMarkLast)
+                        continue;
+                    piece(start);
+                    seg = i;
+                    link = (int)(cp - Renderer::kMarkFirst) - 1;
+                    if (link >= (int)urls.size())
+                        link = -1;
+                }
+                piece(line.size());
                 y += m_r.lineHeight(14);
             }
+            // Every link needs a place, even one whose text (a space) was
+            // lost to wrapping.
+            for (ProfileLink &l : m_profileLinks)
+                if (l.rects.empty())
+                    l.rects.push_back({px, y - top, 0, 0});
         }
         if (!m_profile.webhook) {
             gap();
@@ -2389,12 +2799,21 @@ void App::drawProfile()
             for (const auto &conn : p->connections) {
                 if (draw) {
                     Rect row{px, y, pw, 30};
-                    m_r.fillRoundRect(row, 6, col::bg_input);
+                    // All can be highlighted; those with a web page open it.
+                    std::string url = discord::connectionUrl(conn);
+                    m_profileLinks.push_back({url, {}});
+                    const bool lit = linkRect((int)m_profileLinks.size() - 1, row);
+                    m_r.fillRoundRect(row, 6, lit && m_mouseMode && !url.empty() ? col::hover : col::bg_input);
+                    if (lit && !m_mouseMode)
+                        drawFocusRing(row, 6);
                     // The platform's logo (its name when we have none), then the account.
                     std::string icon = "conn/" + conn.type;
                     float lx = row.x + 10;
                     if (!assets::get("icon/" + icon).empty()) {
-                        drawIcon(icon.c_str(), {lx, row.y + 5, 20, 20}, col::bright);
+                        // In its own colours; some have another for the light theme.
+                        if (m_settings.theme == Theme::Light && !assets::get("icon/" + icon + "/light").empty())
+                            icon += "/light";
+                        drawIcon(icon.c_str(), {lx, row.y + 5, 20, 20}, Color(255, 255, 255));
                         lx += 28;
                     } else {
                         lx += m_r.drawText(lx, row.y + 7, discord::connectionName(conn.type), 13, col::muted) + 10;
@@ -2419,13 +2838,34 @@ void App::drawProfile()
     }
     y += pad;
     m_profileContentH = y - top;
+    if (!tip.empty()) {
+        // What the badge is: above it, or below when there's no room.
+        tip = m_r.ellipsize(tip, 14, inner - 24);
+        Rect t{0, tip_at.y - 40, m_r.measureText(tip, 14) + 24, 30};
+        t.x = std::clamp(tip_at.x + tip_at.w / 2 - t.w / 2, c.x + 12, c.x + c.w - 12 - t.w);
+        if (t.y < view.y + 4)
+            t.y = tip_at.y + tip_at.h + 10;
+        const float left = std::min(1.0f, (m_profileTipUntil - m_frameTime) / (float)kTipFadeMs);
+        auto faded = [&](Color k) { return Color(k.r, k.g, k.b, (uint8_t)(k.a * left)); };
+        m_r.fillRoundRect({t.x - 1, t.y - 1, t.w + 2, t.h + 2}, 8, faded(col::bg_input));
+        m_r.fillRoundRect(t, 7, faded(col::bg_guilds));
+        m_r.drawText(t.x + 12, t.y + 6, tip, 14, faded(col::bright));
+    }
     m_r.popClip();
 
     // Footer.
     bool scrolls = m_profileContentH > view.h;
-    const char *hint = m_mouseMode  ? (scrolls ? "Scroll for more   Click outside to close" : "Click outside to close")
-                       : scrolls ? "(Up/Down) Scroll   (B) Close"
-                                 : "(B) Close";
+    const bool on_link = !m_mouseMode && profileLinkVisible(m_profileSel);
+    const char *hint = on_link && m_profileLinks[m_profileSel].badge
+                           ? "(A) Name   (Left/Right) Badge   (Up/Down) Choose   (B) Close"
+                       : on_link && !m_profileLinks[m_profileSel].url.empty()
+                           ? (scrolls ? "(A) Open   (Up/Down) Choose   (Right stick) Scroll   (B) Close"
+                                      : "(A) Open   (Up/Down) Choose   (B) Close")
+                       : m_mouseMode  ? (scrolls ? "Scroll for more   Click outside to close" : "Click outside to close")
+                       : scrolls ? (m_profileLinks.empty() ? "(Up/Down) Scroll   (B) Close"
+                                                           : "(Up/Down) Choose   (Right stick) Scroll   (B) Close")
+                       : !m_profileLinks.empty() ? "(Up/Down) Choose   (B) Close"
+                                                 : "(B) Close";
     m_r.fillRect({c.x + 16, c.y + c.h - footer, c.w - 32, 1}, col::bg_input);
     m_r.drawText(c.x + c.w / 2 - m_r.measureText(hint, 13) / 2, c.y + c.h - footer + 10, hint, 13, col::faint);
 }
@@ -2468,7 +2908,7 @@ void App::composeMenuChoose(ComposeAction a)
     case ComposeAction::Attach: openPicker(); break;
     case ComposeAction::Remove:
         if (Draft *d = currentDraft())
-            d->has_image = false;
+            d->images.clear();
         break;
     }
 }
@@ -2516,11 +2956,15 @@ void App::drawComposeMenu()
         case ComposeAction::Dictate: label = "Dictate (speak a message)"; break;
         case ComposeAction::Emoji: label = "Add emoji"; break;
         case ComposeAction::Attach:
-            label = d && d->has_image ? "Change attachment"
-                    : m_settings.videos ? "Attach a picture or video"
-                                        : "Attach a picture";
+            label = d && !d->images.empty() ? "Add another attachment"
+                    : m_settings.videos     ? "Attach a picture or video"
+                                            : "Attach a picture";
             break;
-        case ComposeAction::Remove: label = d && d->has_image && d->image.video ? "Remove video" : "Remove picture"; break;
+        case ComposeAction::Remove:
+            label = d && d->images.size() > 1 ? "Remove all attachments"
+                    : d && !d->images.empty() && d->images[0].video ? "Remove video"
+                                                                    : "Remove picture";
+            break;
         case ComposeAction::CancelReply: label = "Cancel reply"; break;
         case ComposeAction::Clear: label = "Clear text"; break;
         case ComposeAction::Reply: label = "Reply"; break;
@@ -2554,7 +2998,7 @@ void App::setPickerTab(int tab)
     if (tab)
         m_album.refreshSaved();
     else
-        m_album.refresh();
+        m_album.refreshAsync();  // shows what it found last time until then
 }
 
 void App::openPicker()
@@ -2563,11 +3007,41 @@ void App::openPicker()
     if (m_pickerTab)
         m_album.refreshSaved();
     else
-        m_album.refresh();
+        m_album.refreshAsync();  // shows what it found last time until then
     m_pickerOpen = true;
     m_pickerIndex = 0;
     m_pickerScroll = 0;
     m_pickerRepeatKey = 0;
+    const Draft *d = currentDraft();
+    m_pickerChosen = d ? d->images : std::vector<Album::Item>();
+}
+
+int App::pickerChosenAt(const Album::Item &it) const
+{
+    for (size_t i = 0; i < m_pickerChosen.size(); i++)
+        if (m_pickerChosen[i].key == it.key)
+            return (int)i;
+    return -1;
+}
+
+Rect App::pickerAttachRect() const
+{
+    return {Renderer::width() - 40 - 170, Renderer::height() - 40, 170, 32};
+}
+
+void App::pickerConfirm()
+{
+    if (!m_openChannel)
+        return;
+    Draft &d = m_drafts[m_openChannel];
+    const bool added = m_pickerChosen.size() > d.images.size();
+    d.images = m_pickerChosen;
+    if (added)
+        m_trayScroll = 1e9f;  // the tray shows the newest (clamped when drawn)
+    if (d.images.empty() && m_composeSel == ComposeItem::RemoveImage)
+        m_composeSel = ComposeItem::Attach;
+    m_composeImage = std::min(m_composeImage, std::max(0, (int)d.images.size() - 1));
+    m_pickerOpen = false;
 }
 
 void App::pickerPick(int index)
@@ -2575,10 +3049,17 @@ void App::pickerPick(int index)
     const auto &items = pickerItems();
     if (index < 0 || (size_t)index >= items.size() || !m_openChannel)
         return;
-    Draft &d = m_drafts[m_openChannel];
-    d.has_image = true;
-    d.image = items[index];
-    m_pickerOpen = false;
+    // Ticks it, or unticks it.
+    const Album::Item &it = items[index];
+    if (int at = pickerChosenAt(it); at >= 0) {
+        m_pickerChosen.erase(m_pickerChosen.begin() + at);
+        return;
+    }
+    if (m_pickerChosen.size() >= kMaxAttachments) {
+        toast("Up to " + std::to_string(kMaxAttachments) + " attachments can go in one message.", false);
+        return;
+    }
+    m_pickerChosen.push_back(it);
 }
 
 Rect App::pickerGridArea() const
@@ -2626,6 +3107,10 @@ void App::handlePickerInput(u64 down, u64 held)
         pickerPick(m_pickerIndex);
         return;
     }
+    if (down & HidNpadButton_Y) {
+        pickerConfirm();
+        return;
+    }
     if (!count)
         return;
     // Four directions with key repeat.
@@ -2667,8 +3152,27 @@ void App::handlePickerInput(u64 down, u64 held)
 void App::drawPicker()
 {
     const float W = Renderer::width(), H = Renderer::height();
+    // A fresh listing of the album: keep the focus on the same picture.
+    if (m_pickerTab == 0) {
+        const auto &before = m_album.items();
+        std::string at = m_pickerIndex >= 0 && (size_t)m_pickerIndex < before.size() ? before[m_pickerIndex].key : "";
+        if (m_album.poll()) {
+            const auto &now = m_album.items();
+            m_pickerIndex = 0;
+            for (size_t i = 0; i < now.size(); i++)
+                if (now[i].key == at)
+                    m_pickerIndex = (int)i;
+            m_pickerScrollPending = m_pickerIndex > 0;
+        }
+    }
     m_r.fillRect({0, 0, W, H}, col::scrim);
-    m_r.drawText(40, 24, m_pickerTab ? "Attach a saved picture" : "Attach a screenshot", 22, col::bright);
+    std::string title = "Saved media";
+    if (!m_pickerTab) {
+        int system = 0, sd = 0;
+        m_album.counts(system, sd);
+        title = "Album (System: " + std::to_string(system) + "  MicroSD: " + std::to_string(sd) + ")";
+    }
+    m_r.drawText(40, 24, title, 22, col::bright);
     for (int t = 0; t < 2; t++) {
         Rect tr = pickerTabRect(t);
         bool on = t == m_pickerTab;
@@ -2682,7 +3186,9 @@ void App::drawPicker()
     const auto &items = pickerItems();
     Rect g = pickerGridArea();
     if (items.empty()) {
-        const std::string &msg = m_pickerTab ? m_album.savedError() : m_album.error();
+        const std::string &msg = m_pickerTab           ? m_album.savedError()
+                                 : !m_album.listed() ? std::string("Looking through the album...")
+                                                     : m_album.error();
         m_r.drawText(W / 2 - m_r.measureText(msg, 17) / 2, H / 2 - 12, msg, 17, col::muted);
     } else {
         // Clamp the scroll, and keep the focused cell in view.
@@ -2711,8 +3217,11 @@ void App::drawPicker()
             if (r.y > g.y + g.h)
                 break;
             bool focus = m_mouseMode ? hovering(r) : (int)i == m_pickerIndex;
-            if (focus && m_mouseMode)
-                m_r.fillRoundRect({r.x - 4, r.y - 4, r.w + 8, r.h + 8}, 9, col::accent);
+            const int chosen = pickerChosenAt(items[i]);
+            if (chosen >= 0)  // ticked: outlined
+                m_r.fillRoundRect({r.x - 3, r.y - 3, r.w + 6, r.h + 6}, 9, col::accent);
+            else if (focus && m_mouseMode)
+                m_r.fillRoundRect({r.x - 4, r.y - 4, r.w + 8, r.h + 8}, 9, col::hover);
             bool failed = false;
             if (GLuint tex = m_images.get(items[i].key, &failed))
                 m_r.drawImage(tex, r, Shape::Rounded);
@@ -2722,27 +3231,74 @@ void App::drawPicker()
                 m_r.drawText(r.x + r.w / 2 - m_r.measureText(t, 13) / 2, r.y + r.h / 2 - 9, t, 13, col::faint);
             }
             if (items[i].video) {
-                // A play badge and the size, since uploads have a limit.
+                // A play badge.
                 float cx = r.x + r.w / 2, cy = r.y + r.h / 2;
                 m_r.fillCircle(cx, cy, 16, Color(0, 0, 0, 160));
                 m_r.fillTriangle(cx - 5, cy - 8, cx + 9, cy, cx - 5, cy + 8, Color(255, 255, 255));
-                if (items[i].size) {
-                    char mb[24];
-                    snprintf(mb, sizeof(mb), "%.1f MB", items[i].size / 1048576.0);
-                    float mw = m_r.measureText(mb, 12);
-                    m_r.fillRoundRect({r.x + r.w - mw - 12, r.y + r.h - 22, mw + 8, 18}, 5, Color(0, 0, 0, 170));
-                    m_r.drawText(r.x + r.w - mw - 8, r.y + r.h - 21, mb, 12, Color(255, 255, 255));
+            }
+            if (items[i].size) {
+                // The size, since uploads have a limit.
+                char mb[24];
+                const double bytes = (double)items[i].size;
+                if (bytes < 1048576.0)
+                    snprintf(mb, sizeof(mb), "%.0f KB", std::max(1.0, bytes / 1024.0));
+                else
+                    snprintf(mb, sizeof(mb), "%.1f MB", bytes / 1048576.0);
+                float mw = m_r.measureText(mb, 12);
+                m_r.fillRoundRect({r.x + r.w - mw - 12, r.y + r.h - 22, mw + 8, 18}, 5, Color(0, 0, 0, 170));
+                m_r.drawText(r.x + r.w - mw - 8, r.y + r.h - 21, mb, 12, Color(255, 255, 255));
+            }
+            // Ticked ones: a numbered circle (the order they'll go in); the
+            // rest an empty one.
+            {
+                const int at = chosen;
+                const float cx = r.x + 18, cy = r.y + 18;
+                if (at >= 0) {
+                    m_r.fillShape({cx - 12, cy - 12, 24, 24}, Shape::Circle, col::accent);
+                    const std::string num = std::to_string(at + 1);
+                    Renderer::Bold b(m_r);
+                    m_r.drawText(cx - m_r.measureText(num, 13) / 2, cy - m_r.lineHeight(13) / 2, num, 13, col::on_accent);
+                } else {
+                    m_r.fillShape({cx - 12, cy - 12, 24, 24}, Shape::Circle, Color(255, 255, 255, 230));
+                    m_r.fillShape({cx - 10, cy - 10, 20, 20}, Shape::Circle, Color(0, 0, 0, 110));
                 }
             }
             if (focus && !m_mouseMode)
                 drawFocusRing(r, 6);
-            std::string label = m_r.ellipsize(items[i].label(), 13, r.w - 4);
+            // Saved ones by name, the album's by when, in the chosen date format.
+            const album::Date &d = items[i].date;
+            std::string label = m_r.ellipsize(
+                items[i].saved ? items[i].name
+                               : numericDate(d.year, d.month, d.day, m_settings.date_format) + " " +
+                                     clockText(d.hour, d.minute, m_settings.clock24),
+                13, r.w - 4);
             m_r.drawText(r.x + 2, r.y + r.h + 7, label, 13, focus ? col::bright : col::muted);
         }
         m_r.popClip();
     }
-    const char *hints = m_mouseMode ? "Click a screenshot or video to attach it" : "(A) Attach   (L/R) Album / Saved   (ZL/ZR) Page   (B) Cancel";
-    m_r.drawText(W - 40 - m_r.measureText(hints, 13), H - 30, hints, 13, col::faint);
+    const char *hints = m_mouseMode ? "Click to select, then Attach" : "(A) Select   (L/R) Album / Saved   (ZL/ZR) Page   (B) Cancel";
+    m_r.drawText(40, H - 30, hints, 13, col::faint);
+    // Attach what's ticked (none: takes off what was attached).
+    {
+        Rect b = pickerAttachRect();
+        const Draft *d = currentDraft();
+        const bool changed = !d ? !m_pickerChosen.empty() : [&] {
+            if (d->images.size() != m_pickerChosen.size())
+                return true;
+            for (size_t i = 0; i < m_pickerChosen.size(); i++)
+                if (d->images[i].key != m_pickerChosen[i].key)
+                    return true;
+            return false;
+        }();
+        std::string label = m_pickerChosen.empty() ? (changed ? "Remove all" : "Done")
+                                                   : "Attach (" + std::to_string(m_pickerChosen.size()) + ")";
+        if (!m_mouseMode)
+            label = "(Y) " + label;
+        const bool lit = !m_pickerChosen.empty();
+        m_r.fillRoundRect(b, 8, lit ? (hovering(b) ? col::accent_hover : col::accent) : hovering(b) ? col::hover : col::bg_input);
+        Renderer::Bold bold(m_r);
+        m_r.drawText(b.x + b.w / 2 - m_r.measureText(label, 15) / 2, b.y + 6, label, 15, lit ? col::on_accent : col::text);
+    }
 }
 
 bool App::canSendNow()
@@ -2774,24 +3330,38 @@ void App::sendDraft()
     text = start == std::string::npos ? std::string() : text.substr(start);
     if (Channel *ch = m_client.findChannel(m_openChannel))
         text = convertShortcodes(text, *ch);
-    if (it->second.has_image) {
-        discord::Upload up;
-        up.filename = it->second.image.uploadName();
-        up.content_type = it->second.image.contentType();
-        std::string error;
+    if (!it->second.images.empty()) {
         Channel *ch = m_client.findChannel(m_openChannel);
-        uint64_t limit = ch ? m_client.uploadLimit(*ch) : Album::kMaxFileBytes;
-        if (!m_album.loadFile(it->second.image, up.data, error, limit)) {
-            // Keep the draft so nothing typed is lost.
-            m_composeError = error;
+        const uint64_t limit = ch ? m_client.uploadLimit(*ch) : Album::kMaxFileBytes;
+        std::vector<discord::Upload> uploads;
+        uint64_t total = 0;
+        for (const Album::Item &item : it->second.images) {
+            discord::Upload up;
+            up.filename = item.uploadName();
+            up.content_type = item.contentType();
+            std::string error;
+            if (!m_album.loadFile(item, up.data, error, limit)) {
+                // Keep the draft so nothing typed is lost.
+                m_composeError = error;
+                m_composeErrorUntil = m_frameTime + 5000;
+                return;
+            }
+            total += up.data.size();
+            uploads.push_back(std::move(up));
+        }
+        if (total > limit) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Together these are %.1f MB, over your %.1f MB upload limit here.",
+                     total / 1048576.0, limit / 1048576.0);
+            m_composeError = msg;
             m_composeErrorUntil = m_frameTime + 5000;
             return;
         }
-        m_client.sendMessage(m_openChannel, text, &up, it->second.reply_to);
+        m_client.sendMessage(m_openChannel, text, uploads, it->second.reply_to);
     } else {
         if (text.empty())
             return;
-        m_client.sendMessage(m_openChannel, text, nullptr, it->second.reply_to);
+        m_client.sendMessage(m_openChannel, text, {}, it->second.reply_to);
     }
     m_drafts.erase(it);
     clearMessageSelection();
@@ -2841,8 +3411,11 @@ void App::moveMessageSelection(int delta)
     }
     i += delta;
     if (i >= (int)m_layout.size()) {
-        clearMessageSelection();
-        return;
+        if (!m_layoutNewer) {
+            clearMessageSelection();
+            return;
+        }
+        i = (int)m_layout.size() - 1;  // more are on their way
     }
     i = std::max(i, 0);
     m_selActive = true;
@@ -2858,6 +3431,9 @@ void App::clearMessageSelection()
     m_selPart = {};
     m_selScrollPending = false;
     m_msgScroll = 0;
+    m_jumpMessage = 0;
+    if (m_openChannel)
+        m_client.jumpToLatest(m_openChannel);
 }
 
 // --- Lists -----------------------------------------------------------------
@@ -2966,7 +3542,7 @@ void App::rebuildRows()
     }
 }
 
-void App::openChannel(Snowflake id)
+void App::openChannel(Snowflake id, Snowflake message)
 {
     Channel *c = m_client.findChannel(id);
     if (!c)
@@ -2988,7 +3564,14 @@ void App::openChannel(Snowflake id)
     m_selPart = {};
     m_composeFocus = false;
     m_layoutVersion = ~0u;
-    m_client.loadMessages(id);
+    m_jumpMessage = message;
+    m_flashMessage = 0;
+    if (message && !m_client.findMessage(id, message)) {
+        m_client.loadAround(id, message);
+    } else if (!message) {
+        m_client.jumpToLatest(id);  // not where a link went earlier
+        m_client.loadMessages(id);
+    }
     m_client.focusChannel(id);
 }
 
@@ -3074,7 +3657,7 @@ void App::drawForum(Rect area)
         Renderer::Bold b(m_r);
         tw = drawLabel(hx + 46, area.y + 14, forum->name, 17, col::bright, area.w / 2) + 44;
     }
-    if (!forum->topic.empty()) {
+    if (!forum->topic.empty() && area.w - tw > 170) {
         std::string topic = discord::emotesAsText(
             discord::resolveMentions(discord::md::plainText(forum->topic), mentionLookup(nullptr), false).text);
         for (auto &c : topic)
@@ -3235,11 +3818,14 @@ void App::drawForum(Rect area)
 
 // --- Input -----------------------------------------------------------------
 
+constexpr float kGuildItem = 60;
+
 void App::moveSelection(int delta)
 {
     if (m_pane == Pane::Guilds) {
-        int count = (int)m_client.guilds().size() + 1;
-        m_guildIndex = std::clamp(m_guildIndex + delta, 0, count - 1);
+        auto items = guildBarItems();
+        int sel = std::clamp(guildBarSel(items) + delta, 0, (int)items.size() - 1);
+        focusBarItem(items[sel]);
     } else if (m_pane == Pane::Channels) {
         // Below the last channel: Disconnect (in a call), then the user
         // panel's buttons.
@@ -3282,6 +3868,14 @@ void App::moveSelection(int delta)
 void App::activate()
 {
     if (m_pane == Pane::Guilds) {
+        if (m_dmFocus && m_folderFocusFrom == m_guildIndex) {
+            openBarDm(m_dmFocus);  // (A) on a pinging DM opens it
+            return;
+        }
+        if (m_folderFocus && m_folderFocusFrom == m_guildIndex) {
+            toggleFolder(m_folderFocus);  // (A) on a folder opens or closes it
+            return;
+        }
         // (A) on a server goes straight into its channel list.
         m_pane = Pane::Channels;
         m_channelsEntered = true;
@@ -3376,8 +3970,6 @@ void App::back()
 
 // --- Pointer input (touch and mouse) ----------------------------------------
 
-constexpr float kGuildItem = 60;
-
 int App::hitGuild(float x, float y) const
 {
     if (x >= kGuildBarW || m_screen != Screen::Main || !sidebarShown())
@@ -3386,8 +3978,122 @@ int App::hitGuild(float x, float y) const
     if (local < 0)
         return -1;
     int index = (int)(local / kGuildItem);
-    int count = (int)const_cast<discord::Client &>(m_client).guilds().size() + 1;
+    int count = (int)const_cast<App *>(this)->guildBarItems().size();
     return index < count ? index : -1;
+}
+
+std::vector<App::BarItem> App::guildBarItems()
+{
+    std::vector<BarItem> items;
+    items.push_back({0, -1, false});
+    // Like Discord: DMs with pings, newest first, as their pictures.
+    for (const auto &c : m_client.dms())
+        if (m_client.mentions(c.id) > 0 && c.id != m_openChannel && items.size() < 11) {
+            BarItem dm;
+            dm.dm = c.id;
+            items.push_back(dm);
+        }
+    const auto &folders = m_client.guildFolders();
+    const int count = (int)m_client.guilds().size();
+    int g = 1;  // guilds() is in folder order
+    for (size_t fi = 0; fi < folders.size() && g <= count; fi++) {
+        const auto &f = folders[fi];
+        if (f.id == 0) {
+            for (size_t k = 0; k < f.guilds.size() && g <= count; k++)
+                items.push_back({g++, -1, false});
+            continue;
+        }
+        items.push_back({-1, (int)fi, false});
+        const bool open = m_openFolders.count(f.id) != 0;
+        for (size_t k = 0; k < f.guilds.size() && g <= count; k++, g++)
+            if (open)
+                items.push_back({g, (int)fi, true});
+    }
+    for (; g <= count; g++)  // not in the folders (shouldn't happen)
+        items.push_back({g, -1, false});
+    return items;
+}
+
+int App::guildBarSel(const std::vector<BarItem> &items)
+{
+    const auto &folders = m_client.guildFolders();
+    const bool on_folder = m_folderFocus && m_folderFocusFrom == m_guildIndex;
+    const bool on_dm = m_dmFocus && m_folderFocusFrom == m_guildIndex;
+    int folder_of = -1;  // the folder row standing in for a server in a closed folder
+    for (size_t i = 0; i < items.size(); i++) {
+        const BarItem &it = items[i];
+        if (on_dm) {
+            if (it.dm == m_dmFocus)
+                return (int)i;
+            continue;
+        }
+        if (it.dm)
+            continue;
+        if (on_folder) {
+            if (it.guild < 0 && folders[it.folder].id == m_folderFocus)
+                return (int)i;
+            continue;
+        }
+        if (it.guild == m_guildIndex)
+            return (int)i;
+        if (it.guild < 0 && !m_openFolders.count(folders[it.folder].id)) {
+            // Which servers this closed folder holds: count through guilds().
+            int g = 1;
+            for (int fi = 0; fi < it.folder; fi++)
+                g += (int)folders[fi].guilds.size();
+            if (m_guildIndex >= g && m_guildIndex < g + (int)folders[it.folder].guilds.size())
+                folder_of = (int)i;
+        }
+    }
+    return folder_of >= 0 ? folder_of : 0;
+}
+
+void App::focusBarItem(const BarItem &it)
+{
+    m_dmFocus = 0;
+    if (it.dm) {
+        m_folderFocus = 0;
+        m_dmFocus = it.dm;
+        m_folderFocusFrom = m_guildIndex;
+    } else if (it.guild >= 0) {
+        m_guildIndex = it.guild;
+        m_folderFocus = 0;
+    } else {
+        m_folderFocus = m_client.guildFolders()[it.folder].id;
+        m_folderFocusFrom = m_guildIndex;
+    }
+}
+
+void App::openBarDm(Snowflake dm)
+{
+    m_dmFocus = m_folderFocus = 0;
+    m_guildIndex = 0;
+    showInSidebar(dm);
+    openChannel(dm);
+    m_profileOpen = false;
+    m_panelFocus = PanelFocus::None;
+    m_pane = Pane::Messages;
+}
+
+void App::toggleFolder(int64_t id)
+{
+    if (!m_openFolders.erase(id))
+        m_openFolders.insert(id);
+    // Kept for next time.
+    m_settings.open_folders.assign(m_openFolders.begin(), m_openFolders.end());
+    m_settings.save();
+}
+
+float App::channelBannerExtra() const
+{
+    // (findGuild isn't const, but only looks.)
+    const Guild *g = m_guildIndex ? const_cast<discord::Client &>(m_client).findGuild(currentGuildId()) : nullptr;
+    return g && !g->banner.empty() ? kChannelW * 9 / 16 - kHeaderH : 0;
+}
+
+float App::channelRowH() const
+{
+    return m_guildIndex == 0 ? 50 : kRowH;
 }
 
 int App::hitChannelRow(float x, float y) const
@@ -3396,10 +4102,13 @@ int App::hitChannelRow(float x, float y) const
         return -1;
     if (y < kHeaderH || y > Renderer::height() - bottomPanelH())
         return -1;
-    float local = y - kHeaderH - 8 + m_channelScroll;
+    const float extra = channelBannerExtra();
+    if (y < kHeaderH + std::max(0.0f, extra - m_channelScroll))
+        return -1;  // on the banner
+    float local = y - kHeaderH - extra - 8 + m_channelScroll;
     if (local < 0)
         return -1;
-    int index = (int)(local / kRowH);
+    int index = (int)(local / channelRowH());
     if ((size_t)index >= m_rows.size() || !m_rows[index].selectable())
         return -1;
     return index;
@@ -3424,10 +4133,17 @@ void App::tapAt(float x, float y)
         return;
     }
     if (m_viewerOpen) {
-        if (viewerSaveRect().contains(x, y))
-            saveViewerImage();
-        else
+        // Hidden text comes back with a tap; shown, a tap hides it again.
+        if (mediaUiAlpha(false) <= 0.05f) {
+            mediaActivity();
+        } else if (viewerCloseRect().contains(x, y)) {
             m_viewerOpen = false;
+        } else if (viewerSaveRect().contains(x, y)) {
+            saveViewerImage();
+            mediaActivity();
+        } else {
+            hideMediaUi();
+        }
         return;
     }
     if (m_pickerOpen) {
@@ -3436,6 +4152,10 @@ void App::tapAt(float x, float y)
                 setPickerTab(t);
                 return;
             }
+        if (pickerAttachRect().contains(x, y)) {
+            pickerConfirm();
+            return;
+        }
         int i = hitPicker(x, y);
         if (i >= 0)
             pickerPick(i);
@@ -3486,13 +4206,26 @@ void App::tapAt(float x, float y)
         return;
     }
     if (m_profileOpen) {
-        if (!profileCardRect().contains(x, y))
+        const Rect c = profileCardRect();
+        if (!c.contains(x, y)) {
             m_profileOpen = false;
+        } else if (y < c.y + c.h - kProfileFooterH) {
+            const float cy = y - c.y + m_profileScroll;  // from the top of the content
+            for (const ProfileLink &l : m_profileLinks)
+                for (const Rect &r : l.rects)
+                    if (r.contains(x, cy)) {
+                        if (l.badge)
+                            showProfileTip((int)(&l - m_profileLinks.data()));
+                        if (!l.url.empty())
+                            openLink(std::string(l.url));
+                        return;
+                    }
+        }
         return;
     }
     if (m_statusMenuOpen) {
         m_statusMenuOpen = false;
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 5; i++)  // the statuses and View profile
             if (statusMenuItemRect(i).contains(x, y))
                 chooseStatus(i);
         return;
@@ -3603,9 +4336,20 @@ void App::tapAt(float x, float y)
         }
     }
     if (sidebarShown() && x < kGuildBarW) {
-        int index = hitGuild(x, y);
+        int hit = hitGuild(x, y);
+        auto items = guildBarItems();
+        if (hit >= 0 && items[hit].dm) {
+            openBarDm(items[hit].dm);
+            return;
+        }
+        if (hit >= 0 && items[hit].guild < 0) {
+            toggleFolder(m_client.guildFolders()[items[hit].folder].id);
+            return;
+        }
+        int index = hit >= 0 ? items[hit].guild : -1;
         if (index >= 0) {
             m_guildIndex = index;
+            m_folderFocus = 0;
             m_pane = Pane::Channels;
             m_channelsEntered = false;
             rebuildRows();
@@ -3621,8 +4365,9 @@ void App::tapAt(float x, float y)
         }
     } else {
         m_pane = Pane::Messages;
-        if (m_openChannel && m_msgScroll > 200 && jumpPillRect().contains(x, y)) {
+        if (m_openChannel && (m_msgScroll > 200 || m_layoutNewer) && jumpPillRect().contains(x, y)) {
             m_msgScroll = 0;
+            m_client.jumpToLatest(m_openChannel);
             m_msgScroller.stop();
         }
         else if (inForum()) {
@@ -3641,8 +4386,8 @@ void App::tapAt(float x, float y)
             openEmojiPicker();
         else if (m_openChannel && attachButtonRect().contains(x, y))
             openComposeMenu();
-        else if (m_openChannel && currentDraft() && currentDraft()->has_image && removeImageRect().contains(x, y))
-            currentDraft()->has_image = false;
+        else if (m_openChannel && trayTap(x, y))
+            ;  // an attachment's x (or the thumbnail, which does nothing)
         else if (m_openChannel && inputBoxRect().contains(x, y))
             composeMessage();
         else if (m_openChannel)
@@ -3728,8 +4473,13 @@ void App::handleTouch()
     }
     HidTouchScreenState state{};
     bool down = hidGetTouchScreenStates(&state, 1) && state.count > 0;
+    if (m_videoOpen || m_viewerOpen) {
+        mediaTouch(state, down);
+        return;
+    }
+    m_pinching = false;
     if (down) {
-        float x = (float)state.touches[0].x, y = (float)state.touches[0].y;
+        float x = state.touches[0].x / Renderer::uiScale(), y = state.touches[0].y / Renderer::uiScale();
         m_mouseMode = false;  // touching the screen hands control back
         if (!m_touching) {
             m_touching = true;
@@ -3737,6 +4487,10 @@ void App::handleTouch()
             m_touchStartX = x;
             m_touchStartY = y;
             m_touchLastY = y;
+            // Touching hides the controller's highlight on the profile card.
+            m_profileSel = -1;
+            fadeProfileTip();
+            m_profileGliding = false;
             pointerDown(x, y);
         } else {
             float dy = y - m_touchLastY;
@@ -3757,8 +4511,11 @@ void App::handleTouch()
         return;
     m_touching = false;
     pointerUp(m_touchStartX, m_touchDragged);
-    if (!m_touchDragged && !m_dragStoppedGlide)
+    if (!m_touchDragged && !m_dragStoppedGlide) {
+        m_tapping = true;
         tapAt(m_touchStartX, m_touchStartY);
+        m_tapping = false;
+    }
 }
 
 u64 App::handlePointer()
@@ -3793,6 +4550,8 @@ u64 App::handlePointer()
         return m_mouseSide == PadPointerSide_Left ? kLeftMouseButtons : kRightMouseButtons;
     }
     float moved = (float)(std::abs(m_pointer.delta_x) + std::abs(m_pointer.delta_y));
+    if (moved > 0 && m_mouseMode && (m_videoOpen || m_viewerOpen))
+        mediaActivity();  // the pointer moving shows the controls
 
     if (!m_mouseMode) {
         // The pointer is "active" whenever a Joy-Con 2 is attached, and its
@@ -3814,8 +4573,8 @@ u64 App::handlePointer()
     }
 
     m_mouseSide = m_pointer.side;
-    m_mouseX = std::clamp((float)m_pointer.x, 0.0f, Renderer::width() - 1);
-    m_mouseY = std::clamp((float)m_pointer.y, 0.0f, Renderer::height() - 1);
+    m_mouseX = std::clamp((float)m_pointer.x / Renderer::uiScale(), 0.0f, Renderer::width() - 1);
+    m_mouseY = std::clamp((float)m_pointer.y / Renderer::uiScale(), 0.0f, Renderer::height() - 1);
     u32 held = padPointerGetButtons(&m_pointer);
     u32 pressed = padPointerGetButtonsDown(&m_pointer);
     u32 released = padPointerGetButtonsUp(&m_pointer);
@@ -3838,7 +4597,19 @@ u64 App::handlePointer()
         m_mouseStickSeen = true;
         logf("app: scrolling with the mouse Joy-Con's stick position");
     }
-    if (push > kStickDeadZone) {
+    const bool media = m_videoOpen || m_viewerOpen;
+    if (media) {
+        // Over a photo the stick zooms at the cursor; nothing under the
+        // viewer scrolls.
+        if (m_viewerOpen && push > kStickDeadZone) {
+            float t = (push - kStickDeadZone) / (1.0f - kStickDeadZone);
+            viewerZoomAt(m_viewZoom * std::exp((stick.y > 0 ? 1.0f : -1.0f) * (0.6f + 2.4f * t * t) * m_frameDt),
+                         m_mouseX, m_mouseY);
+            m_mouseActiveAt = m_frameTime;
+        } else if (m_viewerOpen && m_pointer.wheel_delta_y != 0 && !m_mouseStickSeen) {
+            viewerZoomAt(m_viewZoom * (m_pointer.wheel_delta_y > 0 ? 1.25f : 0.8f), m_mouseX, m_mouseY);
+        }
+    } else if (push > kStickDeadZone) {
         float t = (push - kStickDeadZone) / (1.0f - kStickDeadZone);
         float speed = kStickScrollMin + (kStickScrollMax - kStickScrollMin) * t * t;  // px/s
         wheelScroll(m_mouseX, m_mouseY, (stick.y > 0 ? 1.0f : -1.0f) * speed * m_frameDt);
@@ -3858,22 +4629,34 @@ u64 App::handlePointer()
         m_mouseDragged = false;
         m_mouseStartX = m_mouseX;
         m_mouseStartY = m_mouseLastY = m_mouseY;
-        pointerDown(m_mouseX, m_mouseY);
+        m_mouseLastX = m_mouseX;
+        if (media)
+            m_dragStoppedGlide = false;
+        else
+            pointerDown(m_mouseX, m_mouseY);
     }
     if (m_mouseDown && (held & HidMouseButton_Left)) {
         float dy = m_mouseY - m_mouseLastY;
-        if (!m_mouseDragged && std::fabs(m_mouseY - m_mouseStartY) > 12) {
+        if (!m_mouseDragged && std::hypot(m_mouseX - m_mouseStartX, m_mouseY - m_mouseStartY) > 12) {
             m_mouseDragged = true;
             dy = m_mouseY - m_mouseStartY;
         }
-        if (m_mouseDragged)
-            dragScroll(m_mouseStartX, dy);
+        if (media) {
+            // Dragging moves a zoomed photo around.
+            if (m_mouseDragged && m_viewerOpen)
+                viewerPan(m_mouseX - m_mouseLastX, m_mouseY - m_mouseLastY);
+        } else {
+            if (m_mouseDragged)
+                dragScroll(m_mouseStartX, dy);
+            m_dragVelocity.add(m_frameTime, m_mouseY);
+        }
         m_mouseLastY = m_mouseY;
-        m_dragVelocity.add(m_frameTime, m_mouseY);
+        m_mouseLastX = m_mouseX;
     }
     if (m_mouseDown && (released & HidMouseButton_Left)) {
         m_mouseDown = false;
-        pointerUp(m_mouseStartX, m_mouseDragged);
+        if (!media)
+            pointerUp(m_mouseStartX, m_mouseDragged);
         if (!m_mouseDragged && !m_dragStoppedGlide)
             tapAt(m_mouseX, m_mouseY);
     }
@@ -4266,10 +5049,18 @@ void App::handleInput()
     }
     handleKeyboard();
     if (m_videoOpen) {
+        if (down)
+            mediaActivity();
         handleVideoInput(down);
         return;
     }
     if (m_viewerOpen) {
+        // The sticks zoom and pan without bringing the text back.
+        const u64 sticks = HidNpadButton_StickLLeft | HidNpadButton_StickLRight | HidNpadButton_StickLUp |
+                           HidNpadButton_StickLDown | HidNpadButton_StickRLeft | HidNpadButton_StickRRight |
+                           HidNpadButton_StickRUp | HidNpadButton_StickRDown;
+        if (down & ~sticks)
+            mediaActivity();
         handleViewerInput(down);
         return;
     }
@@ -4282,33 +5073,7 @@ void App::handleInput()
         return;
     }
     if (m_profileOpen) {
-        if (down & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_X))
-            m_profileOpen = false;
-        // Scrolling: d-pad/left stick in steps, ZL/ZR by pages, the right
-        // stick smoothly.
-        const float before = m_profileScroll;
-        if (held & (HidNpadButton_AnyUp | HidNpadButton_AnyDown)) {
-            if (!(held & m_repeatKey) || m_frameTime >= m_repeatAt) {
-                m_profileScroll += (held & HidNpadButton_AnyUp) ? -48.0f : 48.0f;
-                m_repeatAt = m_frameTime + ((held & m_repeatKey) ? 60 : 300);
-                m_repeatKey = held & (HidNpadButton_AnyUp | HidNpadButton_AnyDown);
-            }
-        } else {
-            m_repeatKey = 0;
-        }
-        if (down & HidNpadButton_ZL)
-            m_profileScroll -= 400;
-        if (down & HidNpadButton_ZR)
-            m_profileScroll += 400;
-        HidAnalogStickState rs = padGetStickPos(&m_pad, 1);
-        if (!(ignore & HidNpadButton_StickR) && std::abs(rs.y) > 6000)
-            m_profileScroll -= rs.y / 32767.0f * 14;
-        if (m_profileScroll != before) {
-            // Controller scrolling stops at the ends (no rubber band).
-            float max = std::max(0.0f, m_profileContentH - (profileCardRect().h - 36));
-            m_profileScroll = std::clamp(m_profileScroll, std::min(before, 0.0f), std::max(before, max));
-            m_profileScroller.stop();
-        }
+        handleProfileInput(down, held, ignore);
         return;
     }
     if (m_statusMenuOpen) {
@@ -4372,7 +5137,12 @@ void App::handleInput()
     const u64 right = HidNpadButton_Right | HidNpadButton_StickLRight;
     const u64 left = HidNpadButton_Left | HidNpadButton_StickLLeft;
     if (down & right) {
-        if (m_pane == Pane::Guilds) {
+        if (m_pane == Pane::Guilds && m_dmFocus && m_folderFocusFrom == m_guildIndex) {
+            openBarDm(m_dmFocus);
+        } else if (m_pane == Pane::Guilds && m_folderFocus && m_folderFocusFrom == m_guildIndex) {
+            if (!m_openFolders.count(m_folderFocus))
+                toggleFolder(m_folderFocus);  // Right on a closed folder opens it
+        } else if (m_pane == Pane::Guilds) {
             activate();
             m_channelsEntered = false;  // Right stops at the channel list as a whole
         } else if (m_pane == Pane::Channels && panelFocused()) {
@@ -4407,8 +5177,17 @@ void App::handleInput()
             moved = stepCompose(-1);
         else if (m_pane == Pane::Messages && selectedIndex() >= 0)
             moved = stepPart(-1);
-        if (!moved)
+        if (!moved && m_pane == Pane::Messages && hasMessagesBack()) {
+            // In a thread, only B closes it: Left goes to the channel list
+            // with it still open, as from any other chat.
+            m_composeFocus = false;
+            m_selPart = {};
+            m_panelFocus = PanelFocus::None;
+            m_channelsEntered = false;
+            m_pane = Pane::Channels;
+        } else if (!moved) {
             back();
+        }
     }
     if (down & HidNpadButton_A)
         activate();
@@ -4452,7 +5231,7 @@ void App::handleInput()
             int n = 0;
             for (int i = from + dir; i >= 0 && i < (int)m_layout.size() && covered < 400; i += dir, n++)
                 covered += m_layout[i].height;
-            if (dir > 0 && from + n >= (int)m_layout.size() - 1)
+            if (dir > 0 && from + n >= (int)m_layout.size() - 1 && !m_layoutNewer)
                 clearMessageSelection();
             else if (n)
                 moveMessageSelection(dir * n + (sel < 0 ? dir : 0));
@@ -4468,20 +5247,32 @@ void App::handleInput()
         } else {
             m_stickRepeatAt = 0;
         }
-        // Right stick click: clears the highlight, or with none, dictates.
-        if (down & HidNpadButton_StickR) {
-            if (m_selActive)
-                clearMessageSelection();
-            else
-                toggleDictation();
-        }
+        // Right stick click: clears the highlight and jumps to the latest.
+        if (down & HidNpadButton_StickR)
+            clearMessageSelection();
     }
 }
 
 // --- Frame -----------------------------------------------------------------
 
+void App::updateScale()
+{
+    // The login card only fits up to 125%.
+    const int pct = m_screen == Screen::Login ? std::min(m_settings.ui_scale, 125) : m_settings.ui_scale;
+    if (!m_r.setUiScale(pct / 100.0f))
+        return;
+    m_layoutVersion = ~0u;         // the chat changed width
+    m_settingsScrollPending = true;  // keep the row being changed in view
+    logf("app: interface at %d%%", pct);
+}
+
+float App::msgAvatarR() const { return kMsgAvatarR * m_settings.avatar_scale / 100.0f; }
+float App::msgAvatarX() const { return 16 + msgAvatarR(); }
+float App::msgTextX() const { return msgAvatarX() + msgAvatarR() + 14; }
+
 bool App::frame()
 {
+    updateScale();
     {
         uint64_t now = nowMs();
         // Back from sleep (the hook, or a long gap between frames): the
@@ -4536,6 +5327,7 @@ bool App::frame()
         drawLogin();
     else
         drawMain();
+    drawLogWindow();
     drawCursor();
     m_r.endFrame();
     return true;
@@ -4845,13 +5637,16 @@ void App::drawGuildBar(Rect area)
 {
     m_r.fillRect(area, col::bg_guilds);
     auto &guilds = m_client.guilds();
-    int count = (int)guilds.size() + 1;
-    const float item = 60;
+    const auto &folders = m_client.guildFolders();
+    const auto items = guildBarItems();
+    const int count = (int)items.size();
+    const int sel = guildBarSel(items);
+    const float item = kGuildItem;
 
-    // Bring a newly selected server into view (dragging can scroll it away).
-    float sel_y = 8 + m_guildIndex * item;
-    if (m_guildShown != m_guildIndex) {
-        m_guildShown = m_guildIndex;
+    // Bring a newly selected row into view (dragging can scroll it away).
+    float sel_y = 8 + sel * item;
+    if (m_guildShown != sel) {
+        m_guildShown = sel;
         m_guildScroller.stop();
         if (sel_y - m_guildScroll < 8)
             m_guildScroll = sel_y - 8;
@@ -4860,80 +5655,142 @@ void App::drawGuildBar(Rect area)
     }
     m_guildScroller.update(m_guildScroll, 0, std::max(0.0f, 8 + count * item - area.h + 16), area.h, m_frameDt);
 
+    auto folderColor = [&](int fi, uint8_t a) {
+        const auto &f = folders[fi];
+        // Discord's folders without a colour are its blurple.
+        const uint32_t c = f.has_color && f.color ? f.color : 0x5865f2;
+        return Color((c >> 16) & 255, (c >> 8) & 255, c & 255, a);
+    };
+    // A server's icon (or its initials) in r.
+    auto drawGuildIcon = [&](const Guild &g, Rect r, bool lit) {
+        if (GLuint tex = m_images.get(discord::cdn::guildIconPath(g))) {
+            m_r.drawImage(tex, r, Shape::Squircle);
+            return;
+        }
+        m_r.fillShape(r, Shape::Squircle, lit ? col::accent : col::bg_input);
+        if (r.w < 30)
+            return;  // too small for letters
+        std::string label = initials(g.name);
+        float size = label.size() > 3 ? 13 : 16;
+        label = m_r.ellipsize(label, size, r.w - 4);
+        m_r.drawText(r.x + r.w / 2 - m_r.measureText(label, size) / 2, r.y + r.h / 2 - m_r.lineHeight(size) / 2 + 1,
+                     label, size, lit ? col::on_accent : col::text);
+    };
+
     Rect focus_icon{};
-    bool has_focus = false;
+    bool has_focus = false, focus_round = false;
     m_r.pushClip(area);
+    // Behind each open folder and its servers: a tinted strip.
+    for (int i = 0; i < count; i++) {
+        if (items[i].guild >= 0 || items[i].dm || !m_openFolders.count(folders[items[i].folder].id))
+            continue;
+        int last = i;
+        while (last + 1 < count && items[last + 1].inside && items[last + 1].folder == items[i].folder)
+            last++;
+        const float top = 8 + i * item - m_guildScroll + 4, bottom = 8 + (last + 1) * item - m_guildScroll - 4;
+        m_r.fillRoundRect({area.x + area.w / 2 - 28, top, 56, bottom - top}, 16, folderColor(items[i].folder, 40));
+    }
     for (int i = 0; i < count; i++) {
         float y = 8 + i * item - m_guildScroll;
         if (y + item < 0 || y > area.h)
             continue;
+        const BarItem &it = items[i];
         float cx = area.x + area.w / 2, cy = y + item / 2;
-        bool is_sel = i == m_guildIndex;
+        bool is_sel = i == sel;
         bool is_hover = m_mouseMode && hitGuild(m_mouseX, m_mouseY) == i;
+        // Unread and mentions: of the server, a closed folder's servers, or
+        // (Direct Messages) all DMs.
+        bool unread = false;
+        int mentions = 0;
+        if (it.dm) {
+            mentions = m_client.mentions(it.dm);
+        } else if (it.guild == 0) {
+            // Pinging DMs have their own rows below.
+        } else if (it.guild > 0) {
+            unread = guildUnread(guilds[it.guild - 1]).unread;
+            mentions = guildUnread(guilds[it.guild - 1]).mentions;
+        } else if (!m_openFolders.count(folders[it.folder].id)) {
+            int g = 1;
+            for (int fi = 0; fi < it.folder; fi++)
+                g += (int)folders[fi].guilds.size();
+            for (size_t k = 0; k < folders[it.folder].guilds.size() && g + (int)k <= (int)guilds.size(); k++) {
+                unread |= guildUnread(guilds[g + k - 1]).unread;
+                mentions += guildUnread(guilds[g + k - 1]).mentions;
+            }
+        }
         if (is_sel) {
             Color pill = m_pane == Pane::Guilds ? col::bright : col::muted;
             m_r.fillRoundRect({area.x, cy - 20, 4, 40}, 2, pill);
         } else if (is_hover) {
             m_r.fillRoundRect({area.x, cy - 10, 4, 20}, 2, col::muted);
+        } else if (unread || mentions) {
+            drawUnreadPill(area.x, cy);
         }
-        Color bg = is_sel ? col::accent : is_hover ? col::accent_hover : col::bg_input;
         Rect icon{cx - 24, cy - 24, 48, 48};
         if (is_sel && m_pane == Pane::Guilds && !m_mouseMode)
             focus_icon = icon, has_focus = true;  // outlined after the bar is drawn
-        GLuint tex = i == 0 ? 0 : m_images.get(discord::cdn::guildIconPath(guilds[i - 1]));
-        if (tex) {
-            m_r.drawImage(tex, icon, Shape::Squircle);
-            if (i == 0)
-                m_r.fillRect({area.x + 18, y + item + 1, area.w - 36, 2}, col::bg_input);
-            continue;
-        }
-        m_r.fillShape(icon, Shape::Squircle, bg);
-        if (i == 0) {
+        const bool lit = is_sel || is_hover;
+        // A line under Direct Messages and the pinging DMs.
+        if ((it.guild == 0 || it.dm) && !(i + 1 < count && items[i + 1].dm))
+            m_r.fillRect({area.x + 18, y + item + 1, area.w - 36, 2}, col::bg_input);
+        if (it.dm) {
+            if (const Channel *c = m_client.findChannel(it.dm))
+                drawAvatar(cx, cy, 24, c->label(), c->id, discord::cdn::dmIconPath(*c));
+            if (is_sel && m_pane == Pane::Guilds && !m_mouseMode)
+                focus_round = true;  // a circle, like the picture
+            if (is_sel && m_pane == Pane::Guilds && !m_mouseMode)
+                focus_icon = icon, has_focus = true;
+        } else if (it.guild == 0) {
             // Direct messages.
-            drawIcon("home", {cx - 15, cy - 15, 30, 30}, is_sel || is_hover ? col::on_accent : col::text);
-            m_r.fillRect({area.x + 18, y + item + 1, area.w - 36, 2}, col::bg_input);
-            continue;
+            m_r.fillShape(icon, Shape::Squircle, lit ? col::accent : col::bg_input);
+            drawIcon("home", {cx - 15, cy - 15, 30, 30}, lit ? col::on_accent : col::text);
+        } else if (it.guild > 0) {
+            drawGuildIcon(guilds[it.guild - 1], icon, lit);
+        } else if (m_openFolders.count(folders[it.folder].id)) {
+            // An open folder: a folder in its colour.
+            const Color fc = folderColor(it.folder, 255);
+            m_r.fillRoundRect({cx - 14, cy - 11, 12, 7}, 2, fc);
+            m_r.fillRoundRect({cx - 14, cy - 7, 28, 19}, 3, fc);
+        } else {
+            // A closed folder: its first four servers, small.
+            m_r.fillShape(icon, Shape::Squircle, folderColor(it.folder, lit ? 110 : 70));
+            int g = 1;
+            for (int fi = 0; fi < it.folder; fi++)
+                g += (int)folders[fi].guilds.size();
+            const int n = std::min<int>(4, (int)folders[it.folder].guilds.size());
+            for (int k = 0; k < n && g + k <= (int)guilds.size(); k++) {
+                Rect mini{icon.x + 6 + (k % 2) * 19, icon.y + 6 + (k / 2) * 19, 17, 17};
+                drawGuildIcon(guilds[g + k - 1], mini, false);
+            }
         }
-        std::string label = initials(guilds[i - 1].name);
-        float size = label.size() > 3 ? 13 : 16;
-        label = m_r.ellipsize(label, size, 44);
-        float w = m_r.measureText(label, size);
-        m_r.drawText(cx - w / 2, cy - m_r.lineHeight(size) / 2 + 1, label, size,
-                     is_sel || is_hover ? col::on_accent : col::text);
-        if (i == 0)
-            m_r.fillRect({area.x + 18, y + item + 1, area.w - 36, 2}, col::bg_input);
+        if (mentions)
+            drawMentionBadge(icon.x + icon.w + 2, icon.y + icon.h - 6, mentions, col::bg_guilds);
     }
     if (has_focus)
-        drawFocusShape(focus_icon, Shape::Squircle);
+        drawFocusShape(focus_icon, focus_round ? Shape::Circle : Shape::Squircle);
     m_r.popClip();
 }
 
 void App::drawChannelList(Rect area)
 {
     m_r.fillRect(area, col::bg_channels);
-    // Header: server name.
-    std::string title = "Direct Messages";
-    if (Guild *g = m_client.findGuild(currentGuildId()))
-        title = g->name;
-    m_r.fillRect({area.x, area.y, area.w, kHeaderH}, col::bg_channels);
-    {
-        Renderer::Bold b(m_r);
-        m_r.drawText(area.x + 16, area.y + 14, m_r.ellipsize(title, 17, area.w - 32), 17, col::bright);
-    }
-    m_r.fillRect({area.x, area.y + kHeaderH - 1, area.w, 1}, col::bg_guilds);
-
+    const float rowH = channelRowH();
     Rect list{area.x, area.y + kHeaderH, area.w, area.h - kHeaderH};
-    float sel_y = 8 + m_channelIndex * kRowH;
+    // Rows start under the banner, if any, which scrolls away with them.
+    const float extra = channelBannerExtra();
+    float sel_y = extra + 8 + m_channelIndex * rowH;
     if (m_channelShown != m_channelIndex) {
         // A newly selected channel comes into view (dragging can scroll it away).
         m_channelShown = m_channelIndex;
         m_channelScroller.stop();
-        if (sel_y - m_channelScroll < 8)
-            m_channelScroll = sel_y - 8 - (m_channelIndex > 0 && m_rows[m_channelIndex - 1].header ? kRowH : 0);
-        if (sel_y + kRowH - m_channelScroll > list.h - 8)
-            m_channelScroll = sel_y + kRowH - list.h + 8;
+        if (sel_y - m_channelScroll < 8 + std::max(0.0f, extra - m_channelScroll))
+            m_channelScroll = std::max(0.0f, sel_y - 8 - (m_channelIndex > 0 && m_rows[m_channelIndex - 1].header ? rowH : 0));
+        if (extra > 0 && m_channelScroll <= extra + 2 * rowH && sel_y - m_channelScroll < 8 + std::max(0.0f, extra - m_channelScroll) + rowH)
+            m_channelScroll = 0;  // one of the first rows: all of the banner
+        if (sel_y + rowH - m_channelScroll > list.h - 8)
+            m_channelScroll = sel_y + rowH - list.h + 8;
     }
-    float max_scroll = std::max(0.0f, 16 + m_rows.size() * kRowH - list.h);
+    float max_scroll = std::max(0.0f, extra + 16 + m_rows.size() * rowH - list.h);
     m_channelScroller.update(m_channelScroll, 0, max_scroll, list.h, m_frameDt);
 
     std::set<Snowflake> speaking;
@@ -4946,8 +5803,8 @@ void App::drawChannelList(Rect area)
         m_r.drawText(list.x + 16, list.y + 16, empty, kSmallSize, col::muted);
     }
     for (size_t i = 0; i < m_rows.size(); i++) {
-        float y = list.y + 8 + i * kRowH - m_channelScroll;
-        if (y + kRowH < list.y || y > list.y + list.h)
+        float y = list.y + extra + 8 + i * rowH - m_channelScroll;
+        if (y + rowH < list.y || y > list.y + list.h)
             continue;
         const ChannelRow &row = m_rows[i];
         if (row.header) {
@@ -4962,12 +5819,12 @@ void App::drawChannelList(Rect area)
         }
         if (row.member) {
             if (guild)
-                drawVoiceMember(*guild, row.id, {list.x + 8, y + 1, list.w - 16, kRowH - 2}, speaking);
+                drawVoiceMember(*guild, row.id, {list.x + 8, y + 1, list.w - 16, rowH - 2}, speaking);
             continue;
         }
         bool is_sel = (int)i == m_channelIndex;
         bool is_open = row.id == m_openChannel || (m_openForum && row.id == m_openForum);
-        Rect r{list.x + 8, y + 1, list.w - 16, kRowH - 2};
+        Rect r{list.x + 8, y + 1, list.w - 16, rowH - 2};
         bool is_hover = m_mouseMode && hitChannelRow(m_mouseX, m_mouseY) == (int)i;
         // In mouse mode the hover replaces the controller focus highlight.
         if (is_open)
@@ -4976,22 +5833,119 @@ void App::drawChannelList(Rect area)
             m_r.fillRoundRect(r, 4, col::hover);
         bool in_call = row.voice && m_client.voiceCall().channel_id == row.id;
         bool sel_shown = is_sel && m_pane == Pane::Channels && !m_mouseMode && m_channelsEntered;
-        Color tc = (in_call || is_open || is_hover || sel_shown) ? col::bright : col::muted;
+        // Unread: bright and bold with a pill at the edge; muted: dimmer.
+        const Channel *rch = m_client.findChannel(row.id);
+        const bool row_muted = rch && m_client.muted(*rch);
+        const bool row_unread = rch && !is_open && !row_muted && m_client.unread(*rch);
+        const int row_mentions = is_open ? 0 : m_client.mentions(row.id);
+        if (row_unread || row_mentions)
+            drawUnreadPill(list.x, r.y + r.h / 2);
+        Color tc = (in_call || is_open || is_hover || sel_shown || row_unread) ? col::bright
+                   : row_muted                                                 ? col::faint
+                                                                               : col::muted;
+        const Color row_bg = is_open ? col::selected : is_hover ? col::hover : col::bg_channels;
+        const float badge_w = row_mentions ? drawMentionBadge(r.x + r.w - 8, r.y + r.h / 2, row_mentions, row_bg) + 6 : 0;
         float x = r.x + 10;
         if (m_guildIndex == 0) {
-            drawAvatar(r.x + 16, r.y + r.h / 2, 12, row.label, row.id, row.icon);
-            x = r.x + 36;
+            // Like Discord's: their picture with a status dot, the name, and
+            // under it their status or what they're playing (for a group,
+            // how many are in it).
+            const Channel *ch = m_client.findChannel(row.id);
+            const float acx = r.x + 22, acy = r.y + r.h / 2, ar = 16;
+            drawAvatar(acx, acy, ar, row.label, row.id, row.icon);
+            std::string sub;
+            bool playing = false;
+            if (ch && ch->type == ChannelType_DM && ch->recipients.size() == 1) {
+                const discord::Presence *pr = m_client.knownPresence(ch->recipients[0].id);
+                const std::string status = pr && !pr->status.empty() ? pr->status : "offline";
+                const Color behind = is_open ? col::selected : is_hover ? col::hover : col::bg_channels;
+                const float dx = acx + ar * 0.72f, dy = acy + ar * 0.72f;
+                m_r.fillShape({dx - 7.5f, dy - 7.5f, 15, 15}, Shape::Circle, behind);
+                drawStatusDot(dx, dy, 5.5f, status, behind);
+                if (pr && status != "offline") {
+                    playing = !pr->custom.empty() && !pr->activity.empty();
+                    sub = !pr->custom.empty() ? pr->custom : pr->activity;
+                }
+            } else if (ch && ch->type == ChannelType_GroupDM) {
+                sub = std::to_string(ch->recipients.size() + 1) + " Members";
+            }
+            x = r.x + 46;
+            const float right = r.x + r.w - 8 - badge_w;
+            if (sub.empty()) {
+                Renderer::Bold b(m_r, is_open || sel_shown || row_unread);
+                drawLabel(x, r.y + (r.h - m_r.lineHeight(16)) / 2, row.label, 16, tc, right - x);
+            } else {
+                {
+                    Renderer::Bold b(m_r, is_open || sel_shown || row_unread);
+                    drawLabel(x, r.y + 4, row.label, 16, tc, right - x);
+                }
+                float sx = x;
+                if (playing) {
+                    // Playing something as well: a controller, then the status.
+                    drawIcon("settings/input", {sx, r.y + 28, 15, 15}, col::muted);
+                    sx += 18;
+                    sx += m_r.drawText(sx, r.y + 26, "\u00b7 ", 13, col::muted);
+                }
+                drawLabel(sx, r.y + 26, sub, 13, col::muted, right - sx);
+            }
+            if (sel_shown && !panelFocused())
+                drawFocusRing({r.x + 3, r.y + 3, r.w - 6, r.h - 6}, 4);
+            continue;
         } else if (row.kind) {
             float ix = r.x + 8 + row.indent * 18;
             drawIcon(row.kind, {ix, r.y + r.h / 2 - 10, 20, 20}, in_call ? col::online : col::muted);
             x = ix + 26;
         }
-        Renderer::Bold b(m_r, is_open || sel_shown);
-        drawLabel(x, r.y + 7, row.label, 16, tc, r.x + r.w - x - 8);
+        Renderer::Bold b(m_r, is_open || sel_shown || row_unread);
+        drawLabel(x, r.y + 7, row.label, 16, tc, r.x + r.w - x - 8 - badge_w);
         if (sel_shown && !panelFocused())
             drawFocusRing({r.x + 3, r.y + 3, r.w - 6, r.h - 6}, 4);
     }
     m_r.popClip();
+
+    // Header: the server's name, on its banner while that's in view.
+    std::string title = "Direct Messages";
+    Guild *hg = m_client.findGuild(currentGuildId());
+    if (hg)
+        title = hg->name;
+    const float shown = std::max(0.0f, extra - m_channelScroll);  // of the banner, under the header
+    const float head_h = kHeaderH + shown;
+    m_r.fillRect({area.x, area.y, area.w, head_h}, col::bg_channels);
+    float on_banner = 0;  // 1 with all of it showing, fading as it scrolls away
+    if (extra > 0 && hg) {
+        const std::string path = discord::cdn::guildBannerPath(*hg);
+        GLuint tex = m_images.get(discord::cdn::animatedPath(path));
+        if (!tex)
+            tex = m_images.get(path);
+        if (tex) {
+            // Over the whole way it scrolls, eased at both ends.
+            const float t = std::clamp(shown / extra, 0.0f, 1.0f);
+            on_banner = t * t * (3 - 2 * t);
+            // Inset with rounded corners, like the profile card's banner.
+            const Rect br{area.x + 8, area.y + 8 - (extra - shown), area.w - 16, kHeaderH + extra - 8};
+            m_r.pushClip({area.x, area.y, area.w, head_h});
+            m_r.drawImage(tex, br, Shape::Rounded, Color(255, 255, 255, (uint8_t)(255 * on_banner)));
+            // Shade its top so the name reads on any picture (the first strip
+            // kept inside the rounded corners).
+            for (int k = 0; k < 12; k++) {
+                const float in = k == 0 ? 2 : 0;
+                m_r.fillRect({br.x + in, br.y + k * 5, br.w - 2 * in, 5},
+                             Color(0, 0, 0, (uint8_t)(110 * on_banner * (1 - k / 12.0f))));
+            }
+            m_r.popClip();
+        }
+    }
+    {
+        Renderer::Bold b(m_r);
+        const std::string name = m_r.ellipsize(title, 17, area.w - 32 - 8 * on_banner);
+        // Further in on the banner, clear of its corner.
+        const float nx = area.x + 16 + 4 * on_banner, ny = area.y + 14 + 5 * on_banner;
+        if (on_banner > 0)
+            m_r.drawText(nx + 1, ny + 1, name, 17, Color(0, 0, 0, (uint8_t)(140 * on_banner)));
+        m_r.drawText(nx, ny, name, 17, mixColor(col::bright, Color(255, 255, 255), on_banner));
+    }
+    const Color line = col::bg_guilds;
+    m_r.fillRect({area.x, area.y + head_h - 1, area.w, 1}, Color(line.r, line.g, line.b, (uint8_t)(line.a * (1 - on_banner))));
     // The list as a whole has the controller's focus: (A) goes into it.
     if (m_pane == Pane::Channels && !m_mouseMode && !m_channelsEntered && !panelFocused())
         drawFocusRing({area.x + 7, area.y + 7, area.w - 14, area.h - 14}, 8);
@@ -5214,11 +6168,13 @@ constexpr StatusChoice kStatusChoices[] = {
     {"invisible", "Invisible", "You'll appear offline"},
 };
 constexpr float kStatusItemH = 48;
+constexpr float kStatusDividerH = 9;   // the line before View profile
+constexpr int kStatusMenuItems = 5;    // the four statuses, then View profile
 }  // namespace
 
 Rect App::statusMenuRect() const
 {
-    float h = 4 * kStatusItemH + 12;
+    float h = 4 * kStatusItemH + kStatusDividerH + 40 + 12;
     float x = kGuildBarW + 8, w = kChannelW - 16;
     return {x, Renderer::height() - kUserPanelH - 6 - h, w, h};
 }
@@ -5226,6 +6182,8 @@ Rect App::statusMenuRect() const
 Rect App::statusMenuItemRect(int i) const
 {
     Rect r = statusMenuRect();
+    if (i >= 4)  // View profile: under the line, a little shorter
+        return {r.x + 6, r.y + 6 + 4 * kStatusItemH + kStatusDividerH, r.w - 12, 40};
     return {r.x + 6, r.y + 6 + i * kStatusItemH, r.w - 12, kStatusItemH};
 }
 
@@ -5238,7 +6196,7 @@ void App::handleStatusMenuInput(u64 down)
     if (down & HidNpadButton_AnyUp)
         m_statusMenuIndex = std::max(0, m_statusMenuIndex - 1);
     if (down & HidNpadButton_AnyDown)
-        m_statusMenuIndex = std::min(3, m_statusMenuIndex + 1);
+        m_statusMenuIndex = std::min(kStatusMenuItems - 1, m_statusMenuIndex + 1);
     if (down & HidNpadButton_A) {
         m_statusMenuOpen = false;
         chooseStatus(m_statusMenuIndex);
@@ -5247,6 +6205,12 @@ void App::handleStatusMenuInput(u64 down)
 
 void App::chooseStatus(int i)
 {
+    if (i == 4) {
+        // View profile: our own.
+        const User &me = m_client.me();
+        openProfileOf(me.id, me.displayName());
+        return;
+    }
     if (i < 0 || i >= 4)
         return;
     std::string status = kStatusChoices[i].id;
@@ -5262,9 +6226,9 @@ void App::chooseStatus(int i)
 void App::drawStatusDot(float cx, float cy, float r, const std::string &status, Color bg)
 {
     Color c = status == "idle" ? col::warn : status == "dnd" ? col::danger : status == "invisible" ? col::faint : col::online;
-    m_r.fillShape({cx - r, cy - r, r * 2, r * 2}, Shape::Circle, c);
     if (status == "offline")
         c = col::faint;
+    m_r.fillShape({cx - r, cy - r, r * 2, r * 2}, Shape::Circle, c);
     if (status == "idle") {
         // A crescent moon: a bite out of the top left.
         float br = r * 0.62f, bx = cx - r * 0.42f, by = cy - r * 0.42f;
@@ -5307,6 +6271,17 @@ void App::drawStatusMenu()
         if (picked)
             m_r.fillShape({it.x + it.w - 22, it.y + it.h / 2 - 4, 8, 8}, Shape::Circle, col::accent);
     }
+    // A line, then View profile with our picture.
+    m_r.fillRect({r.x + 12, r.y + 6 + 4 * kStatusItemH + kStatusDividerH / 2 - 0.5f, r.w - 24, 1}, col::bg_guilds);
+    Rect it = statusMenuItemRect(4);
+    const bool focus = m_mouseMode ? hovering(it) : m_statusMenuIndex == 4;
+    if (focus && m_mouseMode)
+        m_r.fillRoundRect(it, 6, col::hover);
+    else if (focus)
+        drawFocusRing({it.x + 3, it.y + 3, it.w - 6, it.h - 6}, 6);
+    const User &me = m_client.me();
+    drawAvatar(it.x + 22, it.y + it.h / 2, 10, me.displayName(), me.id, discord::cdn::avatarPath(me, 64));
+    m_r.drawText(it.x + 42, it.y + (it.h - m_r.lineHeight(15)) / 2, "View profile", 15, col::bright);
 }
 
 // --- Settings ----------------------------------------------------------------
@@ -5363,7 +6338,14 @@ std::vector<App::SettingItem> App::settingItems() const
         y += 12;
         row(SettingRow::LogOut, 52);
         break;
-    case SettingPage::Appearance: row(SettingRow::Theme); break;
+    case SettingPage::Appearance:
+        row(SettingRow::Theme);
+        if (Settings::kScaleOptions) {
+            row(SettingRow::UiScale, 60);
+            row(SettingRow::TextScale, 60);
+            row(SettingRow::AvatarScale, 60);
+        }
+        break;
     case SettingPage::Time:
         row(SettingRow::Clock, 60);
         row(SettingRow::Date, 60);
@@ -5381,6 +6363,8 @@ std::vector<App::SettingItem> App::settingItems() const
             row(SettingRow::VideoCache, 60);
             row(SettingRow::VideoCacheClear, 60);
         }
+        if (!SystemInfo::get().release)
+            row(SettingRow::LogWindow, 60);
         break;
     case SettingPage::Dictation:
         row(SettingRow::SpeechModel, 60);
@@ -5454,8 +6438,7 @@ void App::applySettings()
         // Turned off: stop playback and drop attached clips.
         closeVideo();
         for (auto &[id, d] : m_drafts)
-            if (d.has_image && d.image.video)
-                d.has_image = false;
+            std::erase_if(d.images, [](const Album::Item &a) { return a.video; });
     }
     m_videoCache.setLimit((uint64_t)m_settings.video_cache_mb << 20);
     if (!m_settings.save())
@@ -5468,9 +6451,17 @@ void App::changeSetting(SettingRow row, int dir)
     // switches and pages take A or a tap.
     bool picker = row == SettingRow::Theme || row == SettingRow::Date || row == SettingRow::VideoCache ||
                   row == SettingRow::SpeechModel || row == SettingRow::DictSilence ||
-                  row == SettingRow::DictLanguage || row == SettingRow::Boost;
+                  row == SettingRow::DictLanguage || row == SettingRow::Boost || row == SettingRow::LogWindow ||
+                  row == SettingRow::UiScale || row == SettingRow::TextScale || row == SettingRow::AvatarScale;
     if (dir && !picker)
         return;
+    auto stepScale = [&](const auto &choices, int &value) {
+        const int n = (int)std::size(choices);
+        int i = 0;
+        while (i < n - 1 && choices[i] < value)
+            i++;
+        value = choices[((i + (dir ? dir : 1)) % n + n) % n];
+    };
     switch (row) {
     case SettingRow::PageAppearance: openSettingsPage(SettingPage::Appearance); return;
     case SettingRow::PageTime: openSettingsPage(SettingPage::Time); return;
@@ -5510,6 +6501,9 @@ void App::changeSetting(SettingRow row, int dir)
         m_settings.theme = (Theme)((t % 3 + 3) % 3);
         break;
     }
+    case SettingRow::UiScale: stepScale(Settings::kUiScales, m_settings.ui_scale); break;
+    case SettingRow::TextScale: stepScale(Settings::kTextScales, m_settings.text_scale); break;
+    case SettingRow::AvatarScale: stepScale(Settings::kAvatarScales, m_settings.avatar_scale); break;
     case SettingRow::Clock: m_settings.clock24 = !m_settings.clock24; break;
     case SettingRow::Date: {
         int f = (int)m_settings.date_format + (dir ? dir : 1);
@@ -5554,6 +6548,7 @@ void App::changeSetting(SettingRow row, int dir)
             m_speechTest.start(m ? m->id : speech::kDefaultModel, m_settings.dict_gpu);
         }
         return;
+    case SettingRow::LogWindow: m_settings.log_window = ((m_settings.log_window + (dir ? dir : 1)) % 3 + 3) % 3; break;
     case SettingRow::Boost:
         m_settings.boost = ((m_settings.boost + (dir ? dir : 1)) % 3 + 3) % 3;
         m_booster.setLevel((perf::Level)m_settings.boost);
@@ -5800,6 +6795,21 @@ void App::drawSettings()
             label = "Theme", kind = Picker;
             value = Settings::themeName(m_settings.theme);
             break;
+        case SettingRow::UiScale:
+            label = "Interface size", kind = Picker;
+            value = std::to_string(m_settings.ui_scale) + "%";
+            desc = "Everything: buttons, lists, menus and text.";
+            break;
+        case SettingRow::TextScale:
+            label = "Message text", kind = Picker;
+            value = std::to_string(m_settings.text_scale) + "%";
+            desc = "The text of messages, on top of the interface size.";
+            break;
+        case SettingRow::AvatarScale:
+            label = "Profile pictures", kind = Picker;
+            value = std::to_string(m_settings.avatar_scale) + "%";
+            desc = "The pictures beside messages, on top of the interface size.";
+            break;
         case SettingRow::Clock:
             label = "24-hour time";
             desc = m_settings.clock24 ? "Times show as 14:05." : "Times show as 2:05 PM.";
@@ -5856,6 +6866,11 @@ void App::drawSettings()
             label = "Dictation test", kind = Action;
             action = m_speechTest.busy() ? "Stop" : "Test";
             desc = m_speechTest.status();
+            break;
+        case SettingRow::LogWindow:
+            label = "Log window", kind = Picker;
+            value = m_settings.log_window == 0 ? "Off" : m_settings.log_window == 1 ? "Left" : "Right";
+            desc = "The latest log lines in a top corner. Develop builds only.";
             break;
         case SettingRow::Boost: {
             label = "Speed boost", kind = Picker;
@@ -5935,7 +6950,8 @@ void App::drawSettings()
         SettingRow fr = items[m_settingsIndex].row;
         bool picker = fr == SettingRow::Theme || fr == SettingRow::Date || fr == SettingRow::VideoCache ||
                       fr == SettingRow::SpeechModel || fr == SettingRow::DictSilence ||
-                      fr == SettingRow::DictLanguage || fr == SettingRow::Boost;
+                      fr == SettingRow::DictLanguage || fr == SettingRow::Boost || fr == SettingRow::LogWindow ||
+                      fr == SettingRow::UiScale || fr == SettingRow::TextScale || fr == SettingRow::AvatarScale;
         hints = std::string("(Up/Down) Choose   ") +
                 (fr == SettingRow::Info ? "" : picker ? "(A / Left/Right) Change   " : "(A) Select   ") +
                 (m_settingsPage == SettingPage::Main ? "(B or -) Close" : "(B) Back   (-) Close");
@@ -6037,6 +7053,7 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
         doc = md::parse(content);
     }
     L.spoilers = doc.spoilers;
+    const float ts = textScale(), code_size = kCodeSize * ts;
     const discord::MentionLookup lookup = mentionLookup(&m);
 
     // A piece of text with one style, ready to wrap.
@@ -6045,6 +7062,8 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
         uint16_t style;
         int span, spoiler;
         int link;
+        const char *tag_icon = nullptr;  // a channel tag: see MessageLayout::Run
+        bool tag_message = false;
     };
     float y = 0;
     bool first = true;
@@ -6055,10 +7074,10 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
         Color fg = L.text_color;
         float top_gap = 0;
         switch (line.kind) {
-        case md::LineKind::Heading1: size = 26, bold = true, top_gap = 8; break;
-        case md::LineKind::Heading2: size = 22, bold = true, top_gap = 6; break;
-        case md::LineKind::Heading3: size = 19, bold = true, top_gap = 4; break;
-        case md::LineKind::Subtext: size = 13, fg = col::muted; break;
+        case md::LineKind::Heading1: size = 26 * ts, bold = true, top_gap = 8; break;
+        case md::LineKind::Heading2: size = 22 * ts, bold = true, top_gap = 6; break;
+        case md::LineKind::Heading3: size = 19 * ts, bold = true, top_gap = 4; break;
+        case md::LineKind::Subtext: size = 13 * ts, fg = col::muted; break;
         default: break;
         }
         if (!first)
@@ -6072,7 +7091,7 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
             std::string code = line.spans.empty() ? std::string() : line.spans[0].text;
             for (size_t p; (p = code.find('\t')) != std::string::npos;)
                 code.replace(p, 1, "    ");
-            const float pad = 8, lh = m_r.lineHeight(kCodeSize);
+            const float pad = 8, lh = m_r.lineHeight(code_size);
             Rect box{x0, y + 4, width - x0, 0};
             float cy = box.y + pad;
             // Colours per byte (empty for plain blocks); each wrapped line
@@ -6080,7 +7099,7 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
             // the colour changes.
             std::vector<uint8_t> kinds = discord::syntax::highlight(code, line.lang);
             size_t cursor = 0;
-            for (const auto &text : m_r.wrapText(code, kCodeSize, box.w - 2 * pad)) {
+            for (const auto &text : m_r.wrapText(code, code_size, box.w - 2 * pad)) {
                 size_t off = code.find(text, cursor);
                 if (off == std::string::npos)
                     off = cursor;
@@ -6097,9 +7116,9 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
                     run.x = sx;
                     run.y = cy;
                     run.h = lh;
-                    run.size = kCodeSize;
+                    run.size = code_size;
                     run.text = text.substr(seg, end - seg);
-                    run.w = m_r.measureText(run.text, kCodeSize);
+                    run.w = m_r.measureText(run.text, code_size);
                     run.style = kCodeBlockRun;
                     run.fg = kind ? col::syntax[kind] : col::text;
                     sx += run.w;
@@ -6131,18 +7150,43 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
             // Spans -> items: mentions resolved (code stays literal), emotes
             // swapped for inline placeholders.
             std::vector<Item> items;
+            auto linkIndex = [&](const std::string &url) {
+                auto at = std::find(L.links.begin(), L.links.end(), url);
+                int index = (int)(at - L.links.begin());
+                if (at == L.links.end())
+                    L.links.push_back(url);
+                return index;
+            };
+            // Shows a channel (or a message in it) as a tag: its icon and
+            // name. False when it isn't one we can open.
+            auto addTag = [&](const discord::PlaceLink &place, const md::Span &sp, int link, const std::string &url) {
+                Channel *c = linkedChannel(place);
+                if (!c)
+                    return false;
+                discord::EmoteText et =
+                    discord::extractEmotes(c->isDm() ? c->label() : c->name,
+                                           Renderer::kInlineFirst + (uint32_t)L.emotes.size(), Renderer::kInlineLast);
+                for (const auto &e : et.emotes)
+                    L.emotes.push_back(discord::emotePath(e, 64));
+                const char *icon = c->isThread() ? "thread" : c->isForum() ? "forum" : c->isDm() ? ""
+                                   : c->isText() ? "hash" : "voice";
+                items.push_back({et.text, sp.style, -1, sp.spoiler, link >= 0 ? link : linkIndex(url), icon,
+                                 place.message != 0});
+                return true;
+            };
             for (const md::Span &sp : line.spans) {
                 int link = -1;
-                if ((sp.style & md::Link) && !sp.url.empty()) {
-                    auto at = std::find(L.links.begin(), L.links.end(), sp.url);
-                    link = (int)(at - L.links.begin());
-                    if (at == L.links.end())
-                        L.links.push_back(sp.url);
-                }
+                if ((sp.style & md::Link) && !sp.url.empty())
+                    link = linkIndex(sp.url);
                 if (sp.style & md::Code) {
                     items.push_back({sp.text, sp.style, -1, sp.spoiler, link});
                     continue;
                 }
+                // A bare link to a channel or message: its name as a tag.
+                // (A masked link keeps the text it was given.)
+                if (discord::PlaceLink place; link >= 0 && sp.text == sp.url && discord::parsePlaceLink(sp.url, place))
+                    if (addTag(place, sp, link, sp.url))
+                        continue;
                 discord::MentionText mt = discord::resolveMentions(sp.text, lookup, !system);
                 const int base = (int)L.span_styles.size();
                 for (const auto &ms : mt.spans) {
@@ -6159,6 +7203,25 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
                 auto piece = [&](size_t end) {
                     if (end <= seg)
                         return;
+                    int to = link;
+                    if (active >= 0 && link < 0) {
+                        // A mentioned channel opens, a person shows their profile.
+                        const auto &ms = mt.spans[active];
+                        if (ms.kind == discord::MentionKind::Channel) {
+                            discord::PlaceLink place;
+                            Channel *here = m_client.findChannel(m_openChannel);
+                            place.guild = here ? here->guild_id : 0;
+                            place.channel = ms.id;
+                            if (addTag(place, sp, -1,
+                                       "https://discord.com/channels/" +
+                                           (place.guild ? std::to_string(place.guild) : std::string("@me")) + "/" +
+                                           std::to_string(ms.id)))
+                                return;
+                        } else if (ms.kind == discord::MentionKind::User && ms.id) {
+                            to = linkIndex("user:" + std::to_string(ms.id) + ":" +
+                                           mt.text.substr(seg + 1, end - seg - 1));  // less the @
+                        }
+                    }
                     uint32_t first_cp = Renderer::kInlineFirst + (uint32_t)L.emotes.size();
                     discord::EmoteText et = discord::extractEmotes(
                         std::string_view(mt.text).substr(seg, end - seg), first_cp, Renderer::kInlineLast);
@@ -6169,7 +7232,7 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
                             px *= 2;
                         L.emotes.push_back(discord::emotePath(e, px));
                     }
-                    items.push_back({et.text, sp.style, active < 0 ? -1 : base + active, sp.spoiler, link});
+                    items.push_back({et.text, sp.style, active < 0 ? -1 : base + active, sp.spoiler, to});
                 };
                 while (i < mt.text.size()) {
                     size_t start = i;
@@ -6230,6 +7293,31 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
                     L.runs.push_back(std::move(run));
                     x += w;
                 };
+                if (it.tag_icon) {
+                    // In one piece: the name is cut short rather than wrapped.
+                    Renderer::Bold semibold(m_r);
+                    MessageLayout::Run run;
+                    run.inset = it.tag_icon[0] ? size * 1.45f : size * 0.35f;
+                    const float after = size * (it.tag_message ? 2.05f : 0.35f);
+                    run.text = m_r.ellipsize(it.text, size, std::max(40.0f, right - x0 - run.inset - after));
+                    run.w = run.inset + m_r.measureText(run.text, size) + after;
+                    if (x + run.w > right && x > x0)
+                        newLine();
+                    run.x = x;
+                    run.y = y;
+                    run.h = lh;
+                    run.size = size;
+                    run.style = it.style;
+                    run.spoiler = it.spoiler;
+                    run.link = it.link;
+                    run.bold = true;
+                    run.fg = col::mention_fg;
+                    run.tag_icon = it.tag_icon;
+                    run.tag_message = it.tag_message;
+                    x += run.w;
+                    L.runs.push_back(std::move(run));
+                    continue;
+                }
                 size_t i = 0;
                 while (i < it.text.size()) {
                     bool space = it.text[i] == ' ';
@@ -6289,7 +7377,7 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
                         MessageLayout::EmoteAt e;
                         float slot = run.size * Renderer::kInlineAdvance;
                         e.size = run.size * Renderer::kInlineSize;
-                        e.x = run.x + m_r.measureText(std::string_view(run.text).substr(0, start), run.size) +
+                        e.x = run.x + run.inset + m_r.measureText(std::string_view(run.text).substr(0, start), run.size) +
                               (slot - e.size) / 2;
                         e.y = run.y + (run.h - e.size) / 2;
                         e.index = cp - Renderer::kInlineFirst;
@@ -6311,6 +7399,215 @@ void App::layoutText(MessageLayout &L, const Message &m, const std::string &cont
     L.text_h = y;
 }
 
+void App::layoutEmbeds(MessageLayout &L, const Message &m, float y, float max_w)
+{
+    const float ts = textScale();
+    const float card_max = std::min(440.0f, max_w);
+    const float pad = 12, left = 4 + pad;  // 4: the colour bar
+    const float s = m_r.scale();
+    // Puts a laid out piece of text into the message at (dx, dy).
+    auto merge = [&](MessageLayout &T, float dx, float dy) {
+        const int span0 = (int)L.span_styles.size(), spoiler0 = L.spoilers, link0 = (int)L.links.size();
+        const uint32_t emote0 = (uint32_t)L.emotes.size();
+        for (auto &r : T.runs) {
+            r.x += dx, r.y += dy;
+            if (r.span >= 0)
+                r.span += span0;
+            if (r.spoiler >= 0)
+                r.spoiler += spoiler0;
+            if (r.link >= 0)
+                r.link += link0;
+            L.runs.push_back(std::move(r));
+        }
+        for (auto e : T.emote_at) {
+            e.x += dx, e.y += dy;
+            e.index += emote0;
+            if (e.spoiler >= 0)
+                e.spoiler += spoiler0;
+            L.emote_at.push_back(e);
+        }
+        for (Rect b : T.code_boxes)
+            L.code_boxes.push_back({b.x + dx, b.y + dy, b.w, b.h});
+        for (Rect b : T.quote_bars)
+            L.quote_bars.push_back({b.x + dx, b.y + dy, b.w, b.h});
+        L.span_styles.insert(L.span_styles.end(), T.span_styles.begin(), T.span_styles.end());
+        L.emotes.insert(L.emotes.end(), T.emotes.begin(), T.emotes.end());
+        L.links.insert(L.links.end(), T.links.begin(), T.links.end());
+        L.spoilers += T.spoilers;
+    };
+    // Markdown (descriptions, field values) at the given width.
+    auto markdown = [&](const std::string &text, float size, float width, float dx, float dy) {
+        MessageLayout T;
+        T.id = L.id;
+        T.text_size = size;
+        T.text_color = col::text;
+        std::string t = text;
+        if (t.size() > 700) {
+            size_t cut = 700;
+            while (cut > 0 && ((unsigned char)t[cut] & 0xC0) == 0x80)
+                cut--;
+            t = t.substr(0, cut) + "\u2026";
+        }
+        layoutText(T, m, t, false, width);
+        float h = T.text_h;
+        merge(T, dx, dy);
+        return h;
+    };
+    // Plain lines (provider, author, title, footer), wrapped; a link if url.
+    auto plain = [&](const std::string &text, float size, bool bold, Color fg, const std::string &url, float x,
+                     float dy, float width, int max_lines) {
+        if (text.empty())
+            return 0.0f;
+        std::unique_ptr<Renderer::Bold> b;
+        if (bold)
+            b = std::make_unique<Renderer::Bold>(m_r);
+        int link = -1;
+        if (!url.empty()) {
+            link = (int)L.links.size();
+            L.links.push_back(url);
+        }
+        std::string one = text;
+        for (auto &c : one)
+            if (c == '\n')
+                c = ' ';
+        auto lines = m_r.wrapText(one, size, width);
+        if ((int)lines.size() > max_lines) {
+            lines.resize(max_lines);
+            lines.back() = m_r.ellipsize(lines.back() + "\u2026", size, width);
+        }
+        const float lh = m_r.lineHeight(size);
+        float h = 0;
+        for (const auto &line : lines) {
+            MessageLayout::Run r;
+            r.x = x;
+            r.y = dy + h;
+            r.w = m_r.measureText(line, size);
+            r.h = lh;
+            r.size = size;
+            r.text = line;
+            r.bold = bold;
+            r.link = link;
+            r.fg = link >= 0 ? col::link : fg;
+            L.runs.push_back(std::move(r));
+            h += lh;
+        }
+        return h;
+    };
+
+    for (const Embed &e : m.embeds) {
+        const float top = y + 2;
+        const size_t runs0 = L.runs.size(), boxes0 = L.code_boxes.size(), images0 = L.images.size();
+        const float inner_max = card_max - left - pad;
+        // Videos show their picture large; other thumbnails sit on the right.
+        EmbedMedia big = e.image, thumb = e.thumbnail;
+        const bool is_video = e.type == "video" || !e.video.empty();
+        if (big.url.empty() && is_video)
+            std::swap(big, thumb);
+        if (!big.url.empty() && big.url == thumb.url)
+            thumb = {};
+        float tw = 0, th = 0;
+        if (!thumb.url.empty())
+            fitImage(thumb.width > 0 ? thumb.width : 80, thumb.height > 0 ? thumb.height : 80, 80, 80, false, tw, th);
+        const float text_w = inner_max - (tw > 0 ? tw + 12 : 0);
+
+        float cy = 10;
+        const float gap = 4;
+        auto space = [&](float h) {
+            if (h > 0)
+                cy += h + gap;
+        };
+        space(plain(e.provider, 12 * ts, false, col::muted, e.provider_url, left, top + cy, text_w, 1));
+        space(plain(e.author, 13 * ts, true, col::bright, e.author_url, left, top + cy, text_w, 2));
+        space(plain(e.title, 15 * ts, true, col::bright, e.url, left, top + cy, text_w, 3));
+        if (!e.description.empty())
+            space(markdown(e.description, 14 * ts, text_w, left, top + cy));
+        // Fields: inline ones side by side, up to three a row.
+        for (size_t i = 0; i < e.fields.size();) {
+            size_t n = 1;
+            if (e.fields[i].inline_)
+                while (n < 3 && i + n < e.fields.size() && e.fields[i + n].inline_)
+                    n++;
+            const float col_w = (text_w - (n - 1) * 12) / n;
+            float row_h = 0;
+            for (size_t k = 0; k < n; k++) {
+                const EmbedField &f = e.fields[i + k];
+                const float fx = left + k * (col_w + 12);
+                float fh = plain(f.name, 13 * ts, true, col::bright, {}, fx, top + cy, col_w, 2);
+                if (fh > 0)
+                    fh += 2;
+                if (!f.value.empty())
+                    fh += markdown(f.value, 14 * ts, col_w, fx, top + cy + fh);
+                row_h = std::max(row_h, fh);
+            }
+            space(row_h);
+            i += n;
+        }
+        if (cy > 10)
+            cy -= gap;  // no gap after the last piece
+        // The big picture goes under the text and the thumbnail.
+        if (!big.url.empty()) {
+            cy = std::max(cy, tw > 0 ? 10 + th : 0.0f);
+            if (cy > 10)
+                cy += 8;
+            ImageBlock b;
+            b.source = big.url;
+            b.src_w = big.width;
+            b.src_h = big.height;
+            fitImage(big.width > 0 ? big.width : 400, big.height > 0 ? big.height : 225, inner_max, 300, false, b.w,
+                     b.h);
+            b.url = discord::cdn::sizedImageUrl(b.source, (int)std::ceil(b.w * s), (int)std::ceil(b.h * s));
+            b.in_card = true;
+            b.x = left;
+            b.y = top + cy;
+            if (is_video) {
+                if (!e.video.empty() && m_settings.videos)
+                    b.video = e.video;
+                else
+                    b.link = e.url;
+            }
+            cy += b.h;
+            L.images.push_back(std::move(b));
+        }
+        if (!e.footer.empty()) {
+            cy += 8;
+            cy += plain(e.footer, 12 * ts, false, col::muted, {}, left, top + cy, inner_max, 2);
+        }
+        cy = std::max(cy, tw > 0 ? 10 + th : 0.0f) + 10;
+
+        // As wide as what's in it, up to the most.
+        float content = 0;
+        for (size_t i = runs0; i < L.runs.size(); i++)
+            content = std::max(content, L.runs[i].x + L.runs[i].w - left);
+        for (size_t i = boxes0; i < L.code_boxes.size(); i++)
+            content = std::max(content, L.code_boxes[i].x + L.code_boxes[i].w - left);
+        for (size_t i = images0; i < L.images.size(); i++)
+            content = std::max(content, L.images[i].w);
+        bool has_fields = !e.fields.empty();
+        float card_w = has_fields ? card_max
+                                  : std::min(card_max, left + content + (tw > 0 ? 12 + tw : 0) + pad);
+        card_w = std::max(card_w, std::min(card_max, 160.0f));
+        if (tw > 0) {
+            ImageBlock b;
+            b.source = thumb.url;
+            b.src_w = thumb.width;
+            b.src_h = thumb.height;
+            b.w = tw;
+            b.h = th;
+            b.url = discord::cdn::sizedImageUrl(b.source, (int)std::ceil(tw * s), (int)std::ceil(th * s));
+            b.in_card = true;
+            b.x = card_w - pad - tw;
+            b.y = top + 10;
+            // Before the big picture: it reads first.
+            L.images.insert(L.images.begin() + images0, std::move(b));
+        }
+        MessageLayout::Card c;
+        c.r = {0, top, card_w, cy};
+        c.bar = e.has_color && e.color ? Color::hex(e.color) : col::bg_guilds;
+        L.cards.push_back(c);
+        y = top + cy + 6;
+    }
+}
+
 void App::rebuildLayout(float width)
 {
     auto &cm = m_client.messages(m_openChannel);
@@ -6323,7 +7620,7 @@ void App::rebuildLayout(float width)
     // bottom, so it grows by however much the layout grew below the anchor.
     Snowflake anchor_id = 0;
     float anchor_off = 0;
-    if (m_layoutChannel == m_openChannel && m_msgScroll > 0 && !m_layout.empty()) {
+    if (m_layoutChannel == m_openChannel && (m_msgScroll > 0 || m_layoutNewer) && !m_layout.empty()) {
         float edge = m_layoutHeight - m_msgScroll;  // layout y at the view's bottom
         for (size_t i = m_layout.size(); i-- > 0;) {
             const MessageLayout &L = m_layout[i];
@@ -6336,11 +7633,12 @@ void App::rebuildLayout(float width)
     }
     m_layoutVersion = version;
     m_layoutChannel = m_openChannel;
+    m_layoutNewer = cm.has_newer && cm.loaded;
     m_layout.clear();
     m_layoutHeight = 0;
 
-    const float text_w = width - kMsgTextX - 24;
-    const float lh = m_r.lineHeight(kTextSize);
+    const float text_w = width - msgTextX() - 24;
+    const float ts = textScale(), lh = m_r.lineHeight(kTextSize * ts);
     Snowflake prev_author = 0;
     uint64_t prev_ms = 0;
     Channel *open_ch = m_client.findChannel(m_openChannel);
@@ -6360,7 +7658,11 @@ void App::rebuildLayout(float width)
         L.webhook = m.webhook;
         uint32_t role_color = guild && !m.webhook ? guild->colorFor(m.author.id) : 0;
         L.author_color = role_color ? Color::hex(role_color) : col::bright;
-        L.avatar = discord::cdn::avatarPath(m.author);
+        {
+            // Sharp at the size it's drawn (64 px does up to a bit over that).
+            float px = msgAvatarR() * 2 * m_r.scale();
+            L.avatar = discord::cdn::avatarPath(m.author, px < 72 ? 64 : px < 144 ? 128 : 256);
+        }
         L.time = m.id ? formatTime(ms / 1000, m_settings.clock24, m_settings.date_format) : "";
         L.text_color = m.failed ? col::danger : m.pending ? col::faint : col::text;
 
@@ -6393,9 +7695,30 @@ void App::rebuildLayout(float width)
                             L.mentions_me = true;
         }
         L.text_size = discord::extractEmotes(content, Renderer::kInlineFirst, Renderer::kInlineLast).jumbo
-                          ? kJumboTextSize
-                          : kTextSize;
+                          ? kJumboTextSize * ts
+                          : kTextSize * ts;
         layoutText(L, m, content, system, text_w);
+        // "(edited)" after the text, small and faint, as in Discord: on the
+        // last line if it fits, else on one of its own.
+        if (m.edited && !system && !L.runs.empty()) {
+            MessageLayout::Run ed;
+            ed.text = "(edited)";
+            ed.size = std::max(12.0f, kTextSize * ts * 0.75f);
+            ed.w = m_r.measureText(ed.text, ed.size);
+            ed.fg = col::faint;
+            const MessageLayout::Run &last = L.runs.back();
+            if (last.x + last.w + 5 + ed.w <= text_w && !(last.style & kCodeBlockRun)) {
+                ed.x = last.x + last.w + 5;
+                ed.y = last.y;
+                ed.h = last.h;
+            } else {
+                ed.x = 0;
+                ed.y = L.text_h;
+                ed.h = m_r.lineHeight(L.text_size);
+                L.text_h += ed.h;
+            }
+            L.runs.push_back(std::move(ed));
+        }
         if (m.has_reply) {
             std::string reply_name = m.reply_author;
             if (guild)
@@ -6457,12 +7780,15 @@ void App::rebuildLayout(float width)
             snprintf(size_buf, sizeof(size_buf), " (%.1f KB)", a.size / 1024.0);
             L.extras.push_back({"[file] " + a.filename + size_buf, col::link});
         }
-        if (m.embed_count && !(m.embed_summary.empty() && !m.embed_images.empty())) {
-            std::string e = m.embed_summary.empty() ? "[embed]" : "[embed] " + m.embed_summary;
-            for (auto &c : e)
-                if (c == '\n')
-                    c = ' ';
-            L.extras.push_back({m_r.ellipsize(e, kSmallSize, text_w), col::muted});
+        if (!m.embeds.empty()) {
+            // Cards go under the text and the pictures.
+            float y = L.text_h;
+            if (!L.images.empty() && L.text_h > 0)
+                y += 4;
+            for (const auto &img : L.images)
+                y += img.h + 6;
+            layoutEmbeds(L, m, y, text_w);
+            L.cards_h = L.cards.empty() ? 0 : L.cards.back().r.y + L.cards.back().r.h + 6 - y;
         }
         if (!m.uploading.empty())
             L.extras.push_back({(m.pending ? "Uploading " : "Not sent: ") + m.uploading + (m.pending ? "..." : ""),
@@ -6506,20 +7832,25 @@ void App::rebuildLayout(float width)
         if (L.show_header)
             h += 14 + lh;  // gap + name row
         if (!L.reply.empty())
-            h += 20;
+            h += 20 * ts;
         h += L.text_h;
+        bool loose_images = false;  // pictures not in a card
         for (const auto &img : L.images)
-            h += img.h + 6;
-        if (!L.images.empty() && L.text_h > 0)
+            if (!img.in_card) {
+                h += img.h + 6;
+                loose_images = true;
+            }
+        if (loose_images && L.text_h > 0)
             h += 4;
-        h += L.extras.size() * (kSmallSize * 1.5f);
+        h += L.cards_h;
+        h += L.extras.size() * (kSmallSize * ts * 1.5f);
         if (L.thread_id)
             h += kThreadBoxH + 6;
         if (!L.chips.empty())
             h += 4 + (L.chips.back().row + 1) * (kChipH + kChipGap);
         h += L.show_header ? 4 : 2;
         if (L.show_header)  // room for the avatar
-            h = std::max(h, 14 + (L.reply.empty() ? 0.0f : 20.0f) + 19 + kMsgAvatarR + 6);
+            h = std::max(h, 14 + (L.reply.empty() ? 0.0f : 20 * ts) + msgAvatarR() * 2 + 3);
         L.height = h;
         L.top = m_layoutHeight;
         m_layoutHeight += h;
@@ -6564,6 +7895,16 @@ void App::drawMessages(Rect area)
                      msg, 18, col::muted);
         return;
     }
+    // Being looked at: read up to the latest message (once it's loaded, and
+    // not while looking at older ones).
+    if (const auto &cm = m_client.messages(ch->id); cm.loaded && !cm.has_newer && !cm.messages.empty()) {
+        Snowflake latest = 0;
+        for (auto it = cm.messages.rbegin(); it != cm.messages.rend() && !latest; ++it)
+            if (!it->pending)
+                latest = it->id;
+        if (latest && (m_client.unread(*ch) || m_client.mentions(ch->id)))
+            m_client.ack(ch->id, latest);
+    }
     std::string title = ch->label();
     float tx0 = sidebarButtonRect().x + sidebarButtonRect().w + 10;
     if (hasMessagesBack()) {
@@ -6593,11 +7934,12 @@ void App::drawMessages(Rect area)
     float tw;
     {
         Renderer::Bold b(m_r);
-        tw = drawLabel(tx0, area.y + 14, title, 17, col::bright, area.w / 2) + (tx0 - area.x - 18);
+        tw = drawLabel(tx0, area.y + 14, title, 17, col::bright,
+                       std::min(area.w / 2, area.x + area.w - 16 - tx0)) + (tx0 - area.x - 18);
     }
     if (!ch->isDm() && !ch->isThread())
         title = "#" + ch->name;  // for the placeholder and the welcome line
-    if (!ch->topic.empty()) {
+    if (!ch->topic.empty() && area.w - tw > 140) {
         std::string topic = discord::emotesAsText(discord::resolveMentions(discord::md::plainText(ch->topic), mentionLookup(nullptr), false).text);
         for (auto &c : topic)
             if (c == '\n')
@@ -6614,29 +7956,90 @@ void App::drawMessages(Rect area)
     auto &cm = m_client.messages(m_openChannel);
     rebuildLayout(area.w);
 
-    float max_scroll = std::max(0.0f, m_layoutHeight - view.h);
+    // Room above the oldest message, for "This is the start of..." (or
+    // "Loading..."): part of what scrolls, so it can be rested on.
+    const float top_room = 40;
+    float max_scroll = std::max(0.0f, m_layoutHeight + top_room - view.h);
+    if (m_jumpMessage) {
+        // Following a link to a message: pick it and bring it to the middle.
+        for (size_t i = 0; i < m_layout.size(); i++)
+            if (m_layout[i].id == m_jumpMessage) {
+                const MessageLayout &J = m_layout[i];
+                if (m_jumpSelect)
+                    selectMessageAt((int)i, {});
+                // A message taller than the view shows its top.
+                float to = J.height + 64 > view.h ? m_layoutHeight - J.top - view.h + 24
+                                                  : m_layoutHeight - (J.top + J.height / 2) - view.h / 2;
+                m_msgScroll = std::clamp(to, 0.0f, max_scroll);
+                m_msgScroller.stop();
+                m_flashMessage = m_jumpMessage;
+                m_flashUntil = m_frameTime + 2000;
+                m_jumpMessage = 0;
+                break;
+            }
+        if (m_jumpMessage && !cm.loading) {
+            if (cm.loaded)
+                toast("Couldn't find that message. It may have been deleted.", false);
+            m_jumpMessage = 0;
+        }
+    }
     const int sel = selectedIndex();
     if (m_selActive && sel < 0 && !m_layout.empty())
         m_selActive = false;  // the message went away
     if (sel >= 0 && m_selScrollPending) {
         // Keep the highlighted message in view, with a margin.
         m_selScrollPending = false;
+        const bool retrying = m_selScrollRetried;
         const MessageLayout &S = m_layout[sel];
         const float margin = 24;
         // m_msgScroll is the distance from the bottom: at least min_scroll
         // shows its top, at most max_sel_scroll shows its bottom.
-        float min_scroll = m_layoutHeight - S.top - view.h + margin;
+        const float top_margin = sel == 0 ? top_room : margin;
+        float min_scroll = m_layoutHeight - S.top - view.h + top_margin;
         float max_sel_scroll = m_layoutHeight - (S.top + S.height) - margin;
-        if (S.height + 2 * margin > view.h)
-            m_msgScroll = min_scroll;  // taller than the view: show its top
-        else
+        if (S.height + top_margin + margin > view.h) {
+            // Taller than the view: show the focused part, else its top.
+            float part_top = -1, part_h = 0;
+            if (m_selPart.kind == PartKind::Image && m_selPart.index < S.images.size() &&
+                S.images[m_selPart.index].top >= 0) {
+                part_top = S.images[m_selPart.index].top;
+                part_h = S.images[m_selPart.index].h;
+            } else if (m_selPart.kind == PartKind::Link && S.text_top >= 0) {
+                for (const auto &run : S.runs)
+                    if (run.link == (int)m_selPart.index) {
+                        part_top = S.text_top + run.y;
+                        part_h = run.h;
+                        break;
+                    }
+            } else if (m_selPart.kind == PartKind::Reaction || m_selPart.kind == PartKind::Thread) {
+                part_top = S.height - 1;  // at the bottom
+            }
+            if (part_top < 0) {
+                m_msgScroll = min_scroll;
+                // Not drawn yet, so where the part is isn't known: look again
+                // once it has been (just once).
+                if ((m_selPart.kind == PartKind::Image || m_selPart.kind == PartKind::Link) && !m_selScrollRetried) {
+                    m_selScrollPending = true;
+                    m_selScrollRetried = true;
+                }
+            } else {
+                const float lo = m_layoutHeight - (S.top + part_top) - view.h + margin;    // its top in view
+                const float hi = m_layoutHeight - (S.top + part_top + part_h) - margin;     // its bottom in view
+                m_msgScroll = part_h + 2 * margin > view.h ? lo : std::clamp(m_msgScroll, lo, hi);
+            }
+        } else
             m_msgScroll = std::clamp(m_msgScroll, min_scroll, max_sel_scroll);
-        m_msgScroll = std::max(0.0f, m_msgScroll);
+        // Never past the ends, or the scroller would spring it back.
+        m_msgScroll = std::clamp(m_msgScroll, 0.0f, max_scroll);
         m_msgScroller.stop();
+        if (retrying)
+            m_selScrollRetried = false;
     }
-    m_msgScroller.update(m_msgScroll, 0.0f, max_scroll + (cm.reached_start ? 0 : 40), view.h, m_frameDt);
-    if (cm.loaded && !cm.loading && !cm.reached_start && m_msgScroll >= max_scroll - 300)
+    m_msgScroller.update(m_msgScroll, 0.0f, max_scroll, view.h, m_frameDt);
+    if (cm.loaded && !cm.loading && !cm.reached_start && m_msgScroll >= max_scroll - top_room - 300)
         m_client.loadOlder(m_openChannel);
+    else if (cm.has_newer && cm.loaded && !cm.loading && m_msgScroll <= 300)
+        m_client.loadNewer(m_openChannel);
 
     m_r.pushClip(view);
     float y = view.y + view.h - m_layoutHeight + m_msgScroll;
@@ -6646,8 +8049,9 @@ void App::drawMessages(Rect area)
     } else if (cm.loading) {
         m_r.drawText(view.x + 18, y - 30, "Loading...", kSmallSize, col::faint);
     }
-    const float lh = m_r.lineHeight(kTextSize);
-    const float tx = view.x + kMsgTextX;
+    const float ts = textScale(), lh = m_r.lineHeight(kTextSize * ts);
+    const float ar = msgAvatarR(), ax = view.x + msgAvatarX();
+    const float tx = view.x + msgTextX();
     for (size_t li = 0; li < m_layout.size(); li++) {
         const MessageLayout &L = m_layout[li];
         if (y + L.height < view.y || y > view.y + view.h) {
@@ -6663,6 +8067,11 @@ void App::drawMessages(Rect area)
         if (hovered && (int)li != sel)
             m_r.fillRect({view.x, y, view.w, L.height}, Color(0, 0, 0, 18));
         float cy = y;
+        if (L.id && L.id == m_flashMessage && m_frameTime < m_flashUntil) {
+            const float left = std::min(1.0f, (m_flashUntil - m_frameTime) / 800.0f);
+            m_r.fillRect({view.x, y, view.w, L.height},
+                         Color(col::accent.r, col::accent.g, col::accent.b, (uint8_t)(70 * left)));
+        }
         if (L.mentions_me) {
             m_r.fillRect({view.x, y, view.w, L.height}, Color(240, 177, 50, 20));
             m_r.fillRect({view.x, y, 2, L.height}, col::warn);
@@ -6670,30 +8079,39 @@ void App::drawMessages(Rect area)
         if (L.show_header) {
             cy += 14;
             if (!L.reply.empty()) {
-                m_r.fillRect({view.x + 34, cy + 8, 2, 12}, col::faint);
-                m_r.fillRect({view.x + 34, cy + 8, 28, 2}, col::faint);
-                drawLabel(tx, cy + 1, L.reply, 13, col::muted, L.reply_w);
-                cy += 20;
+                m_r.fillRect({ax - 4, cy + 8 * ts, 2, 12 * ts}, col::faint);
+                m_r.fillRect({ax - 4, cy + 8 * ts, tx - ax - 8, 2}, col::faint);
+                drawLabel(tx, cy + 1, L.reply, 13 * ts, col::muted, L.reply_w);
+                cy += 20 * ts;
             }
-            Rect av{view.x + kMsgAvatarX - kMsgAvatarR, cy + 19 - kMsgAvatarR, kMsgAvatarR * 2, kMsgAvatarR * 2};
+            const float ay = cy - 3 + ar;
+            Rect av{ax - ar, ay - ar, ar * 2, ar * 2};
             if (hovering(av) && !partFocused(li, PartKind::Avatar)) {
                 // An antialiased ring (fillCircle is a polygon with hard edges).
-                const float ring = kMsgAvatarR + 3;
-                float ax = view.x + kMsgAvatarX, ay = cy + 19;
+                const float ring = ar + 3;
                 m_r.fillShape({ax - ring, ay - ring, ring * 2, ring * 2}, Shape::Circle, col::bright);
             }
-            drawAvatar(view.x + kMsgAvatarX, cy + 19, kMsgAvatarR, L.author, L.author_id, L.avatar);
+            drawAvatar(ax, ay, ar, L.author, L.author_id, L.avatar);
             if (partFocused(li, PartKind::Avatar))
-                drawFocusCircle(view.x + kMsgAvatarX, cy + 19, kMsgAvatarR);
+                drawFocusCircle(ax, ay, ar);
             if (av.y + av.h > view.y && av.y < view.y + view.h)
                 m_avatarHits.push_back({av, li});
             float nw;
             {
                 Renderer::Bold b(m_r);
-                nw = drawLabel(tx, cy, L.author, kTextSize, L.author_color, view.w / 2);
+                nw = drawLabel(tx, cy, L.author, kTextSize * ts, L.author_color, view.w / 2);
             }
-            m_r.drawText(tx + nw + 10, cy + 3, L.time, 12, col::faint);
+            m_r.drawText(tx + nw + 10, cy + 3 * ts, L.time, 12 * ts, col::faint);
             cy += lh;
+        }
+        // Embed cards first: their words are runs, drawn over them.
+        for (const auto &c : L.cards) {
+            Rect r{tx + c.r.x, cy + c.r.y, c.r.w, c.r.h};
+            if (r.y + r.h < view.y || r.y > view.y + view.h)
+                continue;
+            m_r.fillRoundRect(r, 5, c.bar);
+            m_r.fillRoundRect({r.x + 4, r.y, r.w - 4, r.h}, 5, col::bg_panel);
+            m_r.fillRect({r.x + 4, r.y, 5, r.h}, col::bg_panel);
         }
         // Text: code boxes and quote bars, then the runs, then emotes.
         for (const Rect &b : L.code_boxes) {
@@ -6729,6 +8147,32 @@ void App::drawMessages(Rect area)
                 fg = col::text;
             }
             bool link_under = false;
+            if (run.tag_icon) {
+                // A channel tag, like Discord's: # name, then > and a speech
+                // bubble when it's a message in it.
+                const Rect r{rx, ry + 1, run.w, run.h - 2};
+                const bool hot = hovering(r);
+                const float s = run.size, mid = r.y + r.h / 2;
+                const Color c = hot ? col::on_accent : col::mention_fg;
+                float top = std::max(r.y, view.y), bottom = std::min(r.y + r.h, view.y + view.h);
+                m_linkHits.push_back({{r.x, top, r.w, bottom - top}, li, run.link});
+                if (partFocused(li, PartKind::Link, (size_t)run.link))
+                    drawFocusRing(r, 4);
+                m_r.fillRoundRect(r, 4, hot ? col::accent : col::mention_bg);
+                if (run.tag_icon[0])
+                    drawIcon(run.tag_icon, {rx + s * 0.3f, mid - s * 0.5f, s, s}, c);
+                float nw;
+                {
+                    Renderer::Bold semibold(m_r);
+                    nw = m_r.drawText(rx + run.inset, ry + (run.h - m_r.lineHeight(s)) / 2, run.text, s, c);
+                }
+                if (run.tag_message) {
+                    const float ex = rx + run.inset + nw;
+                    drawIcon("arrow/forward", {ex + s * 0.25f, mid - s * 0.28f, s * 0.56f, s * 0.56f}, c);
+                    drawIcon("message", {ex + s * 0.83f, mid - s * 0.47f, s * 0.94f, s * 0.94f}, c);
+                }
+                continue;
+            }
             if (run.style & md::Link)
                 fg = col::link;
             if (run.link >= 0) {
@@ -6762,13 +8206,22 @@ void App::drawMessages(Rect area)
             else
                 m_r.fillRoundRect(r, 4, col::bg_input);
         }
+        L.text_top = cy - msg_top;
+        const float text_y = cy;
         cy += L.text_h;
-        if (!L.images.empty() && L.text_h > 0)
+        bool loose_images = false;
+        for (const auto &img : L.images)
+            loose_images |= !img.in_card;
+        if (loose_images && L.text_h > 0)
             cy += 4;
         for (size_t ii = 0; ii < L.images.size(); ii++) {
             const ImageBlock &img = L.images[ii];
             Rect r{tx, cy + 2, img.w, img.h};
-            cy += img.h + 6;
+            if (img.in_card)
+                r = {tx + img.x, text_y + img.y, img.w, img.h};
+            else
+                cy += img.h + 6;
+            img.top = r.y - msg_top;  // for keeping it in view when focused
             if (r.y + r.h < view.y || r.y > view.y + view.h)
                 continue;
             bool hidden = img.spoiler && !m_revealed.count(img.source);
@@ -6789,14 +8242,14 @@ void App::drawMessages(Rect area)
                     m_r.fillRoundRect(r, 6, col::overlay);
             } else {
                 m_r.fillRoundRect(r, 6, hovering(r) ? col::hover : col::bg_input);
-                const char *label = hidden ? "SPOILER" : !img.video.empty() ? "" : failed ? "Image unavailable" : "Loading image...";
+                const char *label = hidden ? "SPOILER" : !img.video.empty() || !img.link.empty() ? "" : failed ? "Image unavailable" : "Loading image...";
                 float size = hidden ? 15 : 13;
                 m_r.drawText(r.x + r.w / 2 - m_r.measureText(label, size) / 2, r.y + r.h / 2 - size * 0.7f, label,
                              size, hidden ? col::bright : col::faint);
             }
             if (partFocused(li, PartKind::Image, ii))
                 drawFocusRing(r, 6);
-            if (!img.video.empty() && !hidden) {
+            if ((!img.video.empty() || !img.link.empty()) && !hidden) {
                 // A play button.
                 float cx = r.x + r.w / 2, cy2 = r.y + r.h / 2;
                 m_r.fillShape({cx - 26, cy2 - 26, 52, 52}, Shape::Circle, Color(0, 0, 0, hovering(r) ? 200 : 150));
@@ -6806,9 +8259,10 @@ void App::drawMessages(Rect area)
             float top = std::max(r.y, view.y), bottom = std::min(r.y + r.h, view.y + view.h);
             m_imageHits.push_back({{r.x, top, r.w, bottom - top}, li, ii});
         }
+        cy += L.cards_h;
         for (const auto &e : L.extras) {
-            m_r.drawText(tx, cy + 2, e.first, kSmallSize, e.second);
-            cy += kSmallSize * 1.5f;
+            m_r.drawText(tx, cy + 2, e.first, kSmallSize * ts, e.second);
+            cy += kSmallSize * ts * 1.5f;
         }
         if (L.thread_id) {
             Rect r{tx, cy + 3, std::min(420.0f, view.x + view.w - 24 - tx), kThreadBoxH};
@@ -6845,19 +8299,29 @@ void App::drawMessages(Rect area)
         // the one picked by tapping (the controller uses (X) instead).
         if (L.id && L.can_reply && ((int)li == sel || hovered) && (m_mouseMode || m_touching || m_selActive)) {
             Rect b{view.x + view.w - 36 - 16, std::max(msg_top + 4, view.y + 4), 36, 26};
+            Rect hit = b;
+            if (!m_mouseMode) {
+                // Inside the message's focus ring: lower than usual on a
+                // message of a single line, but as easy to tap.
+                const float inset = 6;
+                b.h = std::clamp(L.height - 2 * inset, 10.0f, 26.0f);
+                b.y = std::min(std::max(msg_top + inset, view.y + 4), msg_top + L.height - inset - b.h);
+                hit.y = b.y + b.h / 2 - hit.h / 2;
+            }
+            const float radius = std::min(6.0f, b.h / 2);
             // Hidden while its menu is open: the menu grows out of it.
             const bool menu_open = m_composeMenuOpen && m_menuMessage == L.id;
             if (b.y + b.h <= view.y + view.h && !menu_open) {
                 bool on = hovering(b) && !partFocused(li, PartKind::More);  // the controller's focus is the ring
                 if (partFocused(li, PartKind::More))
-                    drawFocusRing({b.x - 1, b.y - 1, b.w + 2, b.h + 2}, 7);
-                m_r.fillRoundRect({b.x - 1, b.y - 1, b.w + 2, b.h + 2}, 7, on ? col::bright : col::bg_guilds);
-                m_r.fillRoundRect(b, 6, on ? col::accent : col::bg_panel);
+                    drawFocusRing({b.x - 1, b.y - 1, b.w + 2, b.h + 2}, radius + 1);
+                m_r.fillRoundRect({b.x - 1, b.y - 1, b.w + 2, b.h + 2}, radius + 1, on ? col::bright : col::bg_guilds);
+                m_r.fillRoundRect(b, radius, on ? col::accent : col::bg_panel);
                 for (int d = -1; d <= 1; d++)
                     m_r.fillCircle(b.x + b.w / 2 + d * 8, b.y + b.h / 2, 2.2f, on ? col::on_accent : col::text);
             }
             if (b.y + b.h <= view.y + view.h) {
-                m_moreButton = b;
+                m_moreButton = hit;
                 m_moreButtonLayout = (int)li;
             }
         }
@@ -6874,7 +8338,7 @@ void App::drawMessages(Rect area)
     m_r.popClip();
 
     // "Jump to present" when scrolled up.
-    if (m_msgScroll > 200) {
+    if (m_msgScroll > 200 || m_layoutNewer) {
         Rect pill = jumpPillRect();
         m_r.fillRoundRect(pill, 14, hovering(pill) ? col::accent_hover : col::accent);
         const char *t = m_mouseMode ? "Jump to latest" : "(RS) Jump to latest";
@@ -6925,24 +8389,49 @@ void App::drawMessages(Rect area)
         if (composeFocused(ComposeItem::Attach))
             drawFocusCircle(cx, cy, 14);
         text_x = a.x + a.w + 8;
-        if (dr && dr->has_image) {
-            Rect t{input.x + 42, input.y + input.h - 35, 53, 30};
-            if (GLuint tex = m_images.get(dr->image.key))
-                m_r.drawImage(tex, t, Shape::Rounded);
-            else
-                m_r.fillRoundRect(t, 4, col::selected);
-            if (dr->image.video)
-                drawIcon("play", {t.x + t.w / 2 - 8, t.y + t.h / 2 - 8, 16, 16}, Color(255, 255, 255, 230));
-            Rect x = removeImageRect();
-            float xc = x.x + x.w / 2, yc = x.y + x.h / 2;
-            bool x_on = hovering(x);
-            m_r.fillShape({xc - 10, yc - 10, 20, 20}, Shape::Circle, x_on ? col::danger : col::selected);
-            drawIcon("close", {xc - 6, yc - 6, 12, 12}, x_on ? col::on_accent : col::text);
-            if (composeFocused(ComposeItem::RemoveImage))
-                drawFocusCircle(xc, yc, 10);
-            text_x = x.x + x.w + 10;
+        if (dr && !dr->images.empty()) {
+            // The attachment tray: a row of square thumbnails, each with an x
+            // to take it off. Wider than the box, it scrolls to keep the
+            // focused one (or the one just added) in view.
+            const size_t n = dr->images.size();
+            const float row_w = n * (kTrayThumb + kTrayGap) - kTrayGap, room = input.w - 24;
+            const float max_scroll = std::max(0.0f, row_w - room);
+            if (composeFocused(ComposeItem::RemoveImage) && m_composeImage >= 0 && (size_t)m_composeImage < n) {
+                const float left = m_composeImage * (kTrayThumb + kTrayGap);
+                m_trayScroll = std::clamp(m_trayScroll, left + kTrayThumb - room, left);
+            }
+            m_trayScroll = std::clamp(m_trayScroll, 0.0f, max_scroll);
+            m_r.pushClip({input.x + 2, input.y + 2, input.w - 4, input.h - 4});
+            for (size_t i = 0; i < n; i++) {
+                const Album::Item &item = dr->images[i];
+                Rect t = trayThumbRect(i);
+                if (t.x + t.w < input.x || t.x > input.x + input.w)
+                    continue;
+                if (m_images.get(item.key))
+                    drawImageCover(item.key, t, Shape::Rounded);
+                else
+                    m_r.fillRoundRect(t, 6, col::selected);
+                if (item.video) {
+                    const float cx = t.x + t.w / 2, cy = t.y + t.h / 2;
+                    m_r.fillCircle(cx, cy, 16, Color(0, 0, 0, 160));
+                    m_r.fillTriangle(cx - 5, cy - 8, cx + 9, cy, cx - 5, cy + 8, Color(255, 255, 255));
+                }
+                // The x on the picture; the controller's ring goes round the
+                // whole thumbnail ((A) takes it off).
+                Rect x = removeImageRect(i);
+                float xc = x.x + x.w / 2, yc = x.y + x.h / 2;
+                const bool focused = trayFocused(i);
+                bool x_on = hovering(x) || focused;
+                m_r.fillShape({xc - 12, yc - 12, 24, 24}, Shape::Circle,
+                              x_on ? col::danger : Color(0, 0, 0, 170));
+                drawIcon("close", {xc - 8, yc - 8, 16, 16}, Color(255, 255, 255));
+                if (focused)
+                    drawFocusRing(t, 6);
+            }
+            m_r.popClip();
         }
     }
+    const float tray = composeTrayH();
     const float text_w = input.x + input.w - 16 - (can_send ? 112 : 0) - text_x;
     const bool kbd = m_kbdTyping && m_kbdChannel == m_openChannel && dr;
     float extra_h = 0;
@@ -6999,7 +8488,7 @@ void App::drawMessages(Rect area)
         const int visible = std::min<int>((int)lines.size(), 5);
         extra_h = (visible - 1) * lh;
         size_t first = caret_line + 1 > (size_t)visible ? caret_line + 1 - visible : 0;
-        float ty = input.y + 10;
+        float ty = input.y + 10 + tray;
         for (size_t i = first; i < lines.size() && i < first + visible; i++, ty += lh) {
             const Line &L = lines[i];
             discord::EmoteText et = draftEmotes(std::string_view(text).substr(L.start, L.end - L.start), ch);
@@ -7032,10 +8521,10 @@ void App::drawMessages(Rect area)
             placeholder += "  (slowmode " + std::to_string(ch->rate_limit_per_user) + "s)";
         m_r.drawText(text_x, input.y + input.h - 30, m_r.ellipsize(placeholder, 16, text_w), 16, col::faint);
     }
-    m_inputExtraH = extra_h;  // the box's size next frame
+    m_inputExtraH = extra_h + tray;  // the box's size next frame
     const bool dict_here = dictating() && m_dictChannel == m_openChannel;
     if (can_send && dict_here)
-        drawDictation({text_x - 6, input.y + 3, text_w + 10, input.h - 6});
+        drawDictation({text_x - 6, input.y + 3 + tray, text_w + 10, input.h - 6 - tray});
     if (can_send) {
         // Dictation's mic: red and pulsing while it listens.
         Rect mb = micButtonRect();
@@ -7117,6 +8606,7 @@ void App::openVideo(const ImageBlock &block)
     m_videoBlock = block;
     m_videoError.clear();
     m_videoOpen = true;
+    mediaActivity();
     m_revealed.insert(block.source);
     if (block.video_size > StreamSource::kMaxBytes) {
         m_videoError = "That video is too big to play here (" + std::to_string(block.video_size >> 20) + " MB).";
@@ -7193,20 +8683,108 @@ void App::updateVideo()
     }
 }
 
+float App::mediaUiAlpha(bool keep)
+{
+    if (keep) {
+        mediaActivity();
+        return 1;
+    }
+    if (!m_mediaUiAt)
+        return 0;
+    constexpr uint64_t kShown = 2500, kFade = 600;
+    const uint64_t t = m_frameTime - m_mediaUiAt;
+    return t < kShown ? 1.0f : t < kShown + kFade ? 1 - (float)(t - kShown) / kFade : 0.0f;
+}
+
+Rect App::videoPlayRect() const
+{
+    return {Renderer::width() / 2 - 40, Renderer::height() / 2 - 40, 80, 80};
+}
+
+Rect App::viewerCloseRect() const
+{
+    return {Renderer::width() - 20 - 44, 18, 44, 44};
+}
+
+// The seek bar's row: play/pause and the time on the left, the total time,
+// save and close on the right.
 Rect App::videoBarRect() const
 {
-    return {150, Renderer::height() - 46, Renderer::width() - 300, 14};
+    return {150, Renderer::height() - 46, Renderer::width() - 150 - 230, 14};
+}
+
+Rect App::videoSaveRect() const
+{
+    Rect c = videoCloseRect();
+    return {c.x - 50, c.y, c.w, c.h};
+}
+
+float App::drawMentionBadge(float right, float cy, int count, Color behind)
+{
+    const std::string t = count > 99 ? "99+" : std::to_string(count);
+    Renderer::Bold b(m_r);
+    const float tw = m_r.measureText(t, 12), w = std::max(18.0f, tw + 10), h = 18;
+    // A ring of the background around it, so it stands out on icons.
+    m_r.fillRoundRect({right - w - 2, cy - h / 2 - 2, w + 4, h + 4}, h / 2 + 2, behind);
+    m_r.fillRoundRect({right - w, cy - h / 2, w, h}, h / 2, col::danger);
+    m_r.drawText(right - w / 2 - tw / 2, cy - m_r.lineHeight(12) / 2, t, 12, Color(255, 255, 255));
+    return w;
+}
+
+const App::GuildUnread &App::guildUnread(Guild &g)
+{
+    if (m_guildUnreadRead != m_client.readVersion() || m_guildUnreadStructure != m_client.structureVersion()) {
+        m_guildUnreadRead = m_client.readVersion();
+        m_guildUnreadStructure = m_client.structureVersion();
+        m_guildUnread.clear();
+    }
+    auto [it, added] = m_guildUnread.try_emplace(g.id);
+    if (added)
+        it->second = {m_client.guildUnread(g), m_client.guildMentions(g)};
+    return it->second;
+}
+
+void App::drawUnreadPill(float x, float cy, float h)
+{
+    m_r.fillRoundRect({x - 4, cy - h / 2, 8, h}, 4, col::bright);
+}
+
+void App::drawMediaButton(Rect r, const char *icon, float alpha)
+{
+    const bool hot = hovering(r);
+    const float cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+    m_r.fillCircle(cx, cy, r.w / 2, Color(255, 255, 255, (uint8_t)((hot ? 60 : 26) * alpha)));
+    drawIcon(icon, {cx - 11, cy - 11, 22, 22}, Color(255, 255, 255, (uint8_t)(255 * alpha)));
+}
+
+void App::saveVideo()
+{
+    const ImageBlock &b = m_videoBlock;
+    if (b.video.empty())
+        return;
+    std::string name = b.name;
+    if (name.empty()) {
+        std::string p = b.video.substr(0, b.video.find('?'));
+        size_t slash = p.rfind('/');
+        name = slash == std::string::npos ? p : p.substr(slash + 1);
+    }
+    m_saver.save(b.video, name);
+    toast("Saving...");
 }
 
 Rect App::videoCloseRect() const
 {
-    return {Renderer::width() - 24 - 100, 20, 100, 36};
+    return {Renderer::width() - 20 - 44, Renderer::height() - 39 - 22, 44, 44};
 }
 
 void App::handleVideoInput(u64 down)
 {
     if (down & HidNpadButton_B) {
         closeVideo();
+        return;
+    }
+    if (down & HidNpadButton_Y) {
+        saveVideo();
         return;
     }
     if (!m_player.isOpen())
@@ -7234,6 +8812,17 @@ void App::handleVideoInput(u64 down)
 
 void App::videoTap(float x, float y)
 {
+    // Like YouTube: a tap brings the controls back; with them showing, the
+    // button in the middle plays or pauses and anywhere else hides them.
+    if (mediaUiAlpha(false) <= 0.05f) {
+        mediaActivity();
+        return;
+    }
+    mediaActivity();
+    if (videoSaveRect().contains(x, y)) {
+        saveVideo();
+        return;
+    }
     if (videoCloseRect().contains(x, y)) {
         closeVideo();
         return;
@@ -7250,6 +8839,11 @@ void App::videoTap(float x, float y)
         m_player.seek((int64_t)(t * m_player.duration()));
         return;
     }
+    if (!videoPlayRect().contains(x, y)) {
+        if (!m_player.paused() && !m_player.ended())
+            hideMediaUi();
+        return;
+    }
     if (m_player.ended()) {
         m_player.seek(0);
         m_player.setPaused(false);
@@ -7261,14 +8855,19 @@ void App::videoTap(float x, float y)
 void App::drawVideo()
 {
     const float W = Renderer::width(), H = Renderer::height();
-    const Color light = Color::hex(0xdcdee3), dim = Color::hex(0x959ba5);
+    // Finished: round again from the start.
+    if (m_player.isOpen() && m_player.ended() && m_videoError.empty()) {
+        m_player.seek(0);
+        m_player.setPaused(false);
+    }
     m_r.fillRect({0, 0, W, H}, Color(0, 0, 0, 255));
     const ImageBlock &b = m_videoBlock;
+    // The whole screen, keeping its shape.
     int sw = m_player.hasFrame() ? m_player.width() : b.src_w;
     int sh = m_player.hasFrame() ? m_player.height() : b.src_h;
     float w, h;
-    fitImage(sw, sh, W - 40, H - 110, true, w, h);
-    Rect r{std::floor(W / 2 - w / 2), std::floor((H - 70) / 2 - h / 2 + 10), w, h};
+    fitImage(sw, sh, W, H, true, w, h);
+    Rect r{std::floor(W / 2 - w / 2), std::floor(H / 2 - h / 2), w, h};
     if (m_player.hasFrame()) {
         m_r.drawNv12(m_player.yTexture(), m_player.uvTexture(), r, m_player.bt709());
     } else if (GLuint tex = m_images.get(b.url)) {
@@ -7276,12 +8875,13 @@ void App::drawVideo()
     } else if (!m_player.isOpen() || m_player.hasVideo()) {
         m_r.fillRect(r, Color(24, 25, 28));
     }
+    const Color light = Color::hex(0xdcdee3), dim = Color::hex(0x959ba5);
     if (m_player.isOpen() && !m_player.hasVideo()) {
         const char *t = "Sound only";
-        m_r.drawText(W / 2 - m_r.measureText(t, 18) / 2, H / 2 - 30, t, 18, dim);
+        m_r.drawText(W / 2 - m_r.measureText(t, 18) / 2, H / 2 - 80, t, 18, dim);
     }
 
-    // Status in the middle: downloading, an error, or paused.
+    // Status in the middle: downloading or an error (always shown).
     std::string status;
     if (!m_videoError.empty())
         status = m_videoError;
@@ -7297,36 +8897,58 @@ void App::drawVideo()
         if (m_player.isOpen() && !m_player.loading() && !m_player.hasVideo())
             status.clear();  // sound only: plays without a picture
     }
+    // The controls stay while paused, finished, loading or failed;
+    // otherwise they fade a moment after the last tap or press.
+    const bool stopped = !m_player.isOpen() || m_player.paused() || m_player.ended();
+    const float a = mediaUiAlpha(stopped || !status.empty());
+    auto fade = [a](Color c) { return Color(c.r, c.g, c.b, (uint8_t)(c.a * a)); };
     if (!status.empty()) {
         status = m_r.ellipsize(status, 15, W - 160);
         float tw = m_r.measureText(status, 15);
-        Rect pill{W / 2 - tw / 2 - 16, r.y + r.h / 2 - 18, tw + 32, 36};
+        Rect pill{W / 2 - tw / 2 - 16, H / 2 - 18, tw + 32, 36};
         m_r.fillRoundRect(pill, 18, Color(0, 0, 0, 190));
         m_r.drawText(pill.x + 16, pill.y + 9, status, 15, m_videoError.empty() ? light : col::danger);
-    } else if (m_player.paused() || m_player.ended()) {
-        float cx = r.x + r.w / 2, cy = r.y + r.h / 2;
-        m_r.fillCircle(cx, cy, 34, Color(0, 0, 0, 170));
-        m_r.fillTriangle(cx - 10, cy - 16, cx + 17, cy, cx - 10, cy + 16, Color(255, 255, 255));
+    }
+    if (a <= 0)
+        return;
+
+    // Shading at the top and bottom, so the controls read on any picture.
+    for (int k = 0; k < 16; k++) {
+        const uint8_t sh_a = (uint8_t)(150 * a * (1 - k / 16.0f));
+        m_r.fillRect({0, k * 6.0f, W, 6}, Color(0, 0, 0, sh_a));
+        m_r.fillRect({0, H - (k + 1) * 6.0f, W, 6}, Color(0, 0, 0, sh_a));
     }
 
-    // Close button and title.
-    Rect cb = videoCloseRect();
-    m_r.fillRoundRect(cb, 8, hovering(cb) ? Color(70, 72, 78) : Color(48, 50, 56));
-    m_r.drawText(cb.x + cb.w / 2 - m_r.measureText("Close", 15) / 2, cb.y + 8, "Close", 15, light);
-    m_r.drawText(24, 28, m_r.ellipsize(b.name.empty() ? "Video" : b.name, kSmallSize, W / 2), kSmallSize, light);
+    // Play/pause in the middle (when nothing's loading).
+    if (status.empty() && m_player.isOpen()) {
+        Rect pr = videoPlayRect();
+        float cx = pr.x + pr.w / 2, cy = pr.y + pr.h / 2;
+        m_r.fillCircle(cx, cy, 34, fade(Color(0, 0, 0, hovering(pr) ? 200 : 150)));
+        if (stopped)
+            m_r.fillTriangle(cx - 10, cy - 16, cx + 17, cy, cx - 10, cy + 16, fade(Color(255, 255, 255)));
+        else {
+            m_r.fillRect({cx - 11, cy - 15, 8, 30}, fade(Color(255, 255, 255)));
+            m_r.fillRect({cx + 3, cy - 15, 8, 30}, fade(Color(255, 255, 255)));
+        }
+    }
 
-    // Controls: play/pause, the seek bar and the time.
+    // The title; save and close are at the end of the seek bar.
+    drawMediaButton(videoSaveRect(), "download", a);
+    drawMediaButton(videoCloseRect(), "close", a);
+    m_r.drawText(24, 28, m_r.ellipsize(b.name.empty() ? "Video" : b.name, kSmallSize, W / 2), kSmallSize, fade(light));
+
+    // Bottom: play/pause, the seek bar and the time.
     Rect bar = videoBarRect();
     int64_t pos = m_player.isOpen() ? m_player.position() : 0, dur = m_player.duration();
     float bx = 40, by = bar.y + bar.h / 2;
-    if (m_player.isOpen() && !m_player.paused() && !m_player.ended()) {
-        m_r.fillRect({bx, by - 9, 6, 18}, light);
-        m_r.fillRect({bx + 11, by - 9, 6, 18}, light);
+    if (!stopped) {
+        m_r.fillRect({bx, by - 9, 6, 18}, fade(light));
+        m_r.fillRect({bx + 11, by - 9, 6, 18}, fade(light));
     } else {
-        m_r.fillTriangle(bx, by - 10, bx + 18, by, bx, by + 10, light);
+        m_r.fillTriangle(bx, by - 10, bx + 18, by, bx, by + 10, fade(light));
     }
-    m_r.drawText(bx + 36, by - 9, clockText(pos), 13, light);
-    m_r.fillRoundRect(bar, 7, Color(60, 62, 68));
+    m_r.drawText(bx + 36, by - 9, clockText(pos), 13, fade(light));
+    m_r.fillRoundRect(bar, 7, fade(Color(255, 255, 255, 60)));
     // How much has downloaded, under the played part (bytes stand in for
     // time). Not shown for videos played from the cache or once complete.
     if (m_videoStream && m_videoStream->ready() && !m_videoStream->failed()) {
@@ -7334,19 +8956,19 @@ void App::drawVideo()
         if (total > 0 && have < total) {
             float d = std::clamp((float)((double)have / (double)total), 0.0f, 1.0f);
             if (d > 0)
-                m_r.fillRoundRect({bar.x, bar.y, std::max(bar.h, bar.w * d), bar.h}, 7, Color(120, 123, 130));
+                m_r.fillRoundRect({bar.x, bar.y, std::max(bar.h, bar.w * d), bar.h}, 7, fade(Color(255, 255, 255, 110)));
         }
     }
     if (dur > 0) {
         float f = std::clamp((float)pos / (float)dur, 0.0f, 1.0f);
         if (f > 0)
-            m_r.fillRoundRect({bar.x, bar.y, std::max(bar.h, bar.w * f), bar.h}, 7, col::accent);
-        m_r.fillCircle(bar.x + bar.w * f, by, 9, light);
+            m_r.fillRoundRect({bar.x, bar.y, std::max(bar.h, bar.w * f), bar.h}, 7, fade(col::accent));
+        m_r.fillCircle(bar.x + bar.w * f, by, 9, fade(light));
     }
-    m_r.drawText(bar.x + bar.w + 16, by - 9, clockText(dur), 13, light);
-    std::string hint = m_mouseMode ? "(Click) Play / pause   (Click the bar) Seek"
-                                   : "(A) Play / pause   (Left/Right) 5s   (L/R) 15s   (B) Close";
-    m_r.drawText(W - 24 - m_r.measureText(hint, 12), H - 22, hint, 12, dim);
+    m_r.drawText(bar.x + bar.w + 16, by - 9, clockText(dur), 13, fade(light));
+    std::string hint = m_mouseMode ? "(Click) Show controls   (Click the bar) Seek"
+                                   : "(A) Play / pause   (Left/Right) 5s   (L/R) 15s   (Y) Save   (B) Close";
+    m_r.drawText(W - 24 - m_r.measureText(hint, 12), 30, hint, 12, fade(dim));
 }
 
 // --- Image viewer ------------------------------------------------------------
@@ -7369,6 +8991,11 @@ void App::fitImage(int src_w, int src_h, float max_w, float max_h, bool allow_up
 void App::openViewer(size_t layout, size_t image)
 {
     if (layout < m_layout.size() && image < m_layout[layout].images.size() &&
+        !m_layout[layout].images[image].link.empty()) {
+        openLink(m_layout[layout].images[image].link);
+        return;
+    }
+    if (layout < m_layout.size() && image < m_layout[layout].images.size() &&
         !m_layout[layout].images[image].video.empty()) {
         openVideo(m_layout[layout].images[image]);
         return;
@@ -7377,7 +9004,7 @@ void App::openViewer(size_t layout, size_t image)
     m_viewerIndex = 0;
     for (size_t li = 0; li < m_layout.size(); li++) {
         for (size_t ii = 0; ii < m_layout[li].images.size(); ii++) {
-            if (!m_layout[li].images[ii].video.empty())
+            if (!m_layout[li].images[ii].video.empty() || !m_layout[li].images[ii].link.empty())
                 continue;
             if (li == layout && ii == image)
                 m_viewerIndex = m_viewerImages.size();
@@ -7387,12 +9014,15 @@ void App::openViewer(size_t layout, size_t image)
     if (m_viewerImages.empty())
         return;
     m_revealed.insert(m_viewerImages[m_viewerIndex].source);
+    resetViewerZoom();
     m_viewerOpen = true;
+    mediaActivity();
 }
 
 Rect App::viewerSaveRect() const
 {
-    return {Renderer::width() - 24 - 120, 20, 120, 36};
+    Rect c = viewerCloseRect();
+    return {c.x - 52, c.y, c.w, c.h};
 }
 
 void App::saveViewerImage()
@@ -7422,14 +9052,55 @@ void App::toast(const std::string &msg, bool ok)
     m_toastUntil = m_frameTime + (ok ? 2500 : 4000);
 }
 
+void App::drawLogWindow()
+{
+    if (SystemInfo::get().release || m_settings.log_window == 0)
+        return;
+    const float size = 11, w = 440, pad = 8, lh = m_r.lineHeight(size);
+    const size_t rows = 12;
+    std::vector<std::string> recent;
+    if (logRecent(m_logSeen, recent)) {
+        // Wrapped again only when something was logged. Long lines get up
+        // to three rows, as what went wrong is often at the end.
+        m_logLines.clear();
+        for (const std::string &line : recent) {
+            std::string low = line;
+            for (char &c : low)
+                c = (char)tolower((unsigned char)c);
+            bool bad = false;
+            for (const char *word : {"fail", "error", "couldn't", "crash", "unavailable", "refused", "rejected"})
+                bad |= low.find(word) != std::string::npos;
+            auto wrapped = m_r.wrapText(line, size, w - 2 * pad);
+            for (size_t i = 0; i < wrapped.size() && i < 3; i++)
+                m_logLines.emplace_back(i == 2 && wrapped.size() > 3 ? wrapped[i] + "..." : wrapped[i], bad);
+        }
+        if (m_logLines.size() > rows)
+            m_logLines.erase(m_logLines.begin(), m_logLines.end() - (ptrdiff_t)rows);
+    }
+    if (m_logLines.empty())
+        return;
+    const float h = m_logLines.size() * lh + 2 * pad;
+    Rect r{m_settings.log_window == 1 ? 8 : Renderer::width() - w - 8, 8, w, h};
+    // The same on every theme: light text on a dark, see-through box.
+    m_r.fillRoundRect(r, 6, Color(0, 0, 0, 165));
+    m_r.pushClip(r);
+    float y = r.y + pad;
+    for (const auto &[text, bad] : m_logLines) {
+        m_r.drawText(r.x + pad, y, text, size, bad ? Color::hex(0xff8a8a) : Color::hex(0xd8dce2));
+        y += lh;
+    }
+    m_r.popClip();
+}
+
 void App::drawToast()
 {
     if (m_toast.empty() || m_frameTime >= m_toastUntil)
         return;
-    float tw = m_r.measureText(m_toast, 15);
+    const std::string text = m_r.ellipsize(m_toast, 15, Renderer::width() - 80);
+    float tw = m_r.measureText(text, 15);
     Rect r{Renderer::width() / 2 - tw / 2 - 18, 18, tw + 36, 34};
     m_r.fillRoundRect(r, 17, m_toastOk ? Color::hex(0x248046) : col::danger);
-    m_r.drawText(r.x + 18, r.y + 7, m_toast, 15, col::on_accent);
+    m_r.drawText(r.x + 18, r.y + 7, text, 15, col::on_accent);
 }
 
 void App::handleViewerInput(u64 down)
@@ -7442,36 +9113,177 @@ void App::handleViewerInput(u64 down)
         m_viewerOpen = false;
         return;
     }
+    if (down & HidNpadButton_StickR) {
+        resetViewerZoom();
+        return;
+    }
+    // The right stick zooms (up for in); zoomed in, the left stick pans.
+    const float W = Renderer::width(), H = Renderer::height();
+    HidAnalogStickState rs = padGetStickPos(&m_pad, 1);
+    if (std::abs(rs.y) > 6000)
+        viewerZoomAt(m_viewZoom * std::exp(rs.y / 32767.0f * 2.2f * m_frameDt), W / 2, H / 2);
+    const bool zoomed = m_viewZoom > 1.01f;
+    if (zoomed) {
+        HidAnalogStickState ls = padGetStickPos(&m_pad, 0);
+        float px = std::abs(ls.x) > 6000 ? ls.x / 32767.0f : 0, py = std::abs(ls.y) > 6000 ? ls.y / 32767.0f : 0;
+        if (px || py)
+            viewerPan(-px * 900 * m_frameDt, py * 900 * m_frameDt);
+    }
     int step = 0;
-    if (down & (HidNpadButton_Left | HidNpadButton_StickLLeft | HidNpadButton_L | HidNpadButton_ZL))
+    const u64 stick_l = zoomed ? 0 : HidNpadButton_StickLLeft, stick_r = zoomed ? 0 : HidNpadButton_StickLRight;
+    if (down & (HidNpadButton_Left | stick_l | HidNpadButton_L | HidNpadButton_ZL))
         step = -1;
-    if (down & (HidNpadButton_Right | HidNpadButton_StickLRight | HidNpadButton_R | HidNpadButton_ZR))
+    if (down & (HidNpadButton_Right | stick_r | HidNpadButton_R | HidNpadButton_ZR))
         step = 1;
-    if (step) {
-        long next = (long)m_viewerIndex + step;
-        if (next >= 0 && next < (long)m_viewerImages.size()) {
-            m_viewerIndex = (size_t)next;
-            m_revealed.insert(m_viewerImages[m_viewerIndex].source);
-        }
+    if (step)
+        viewerStep(step);
+}
+
+void App::viewerStep(int dir)
+{
+    long next = (long)m_viewerIndex + dir;
+    if (next >= 0 && next < (long)m_viewerImages.size()) {
+        m_viewerIndex = (size_t)next;
+        m_revealed.insert(m_viewerImages[m_viewerIndex].source);
+        resetViewerZoom();
     }
 }
 
-void App::drawViewer()
+void App::resetViewerZoom()
+{
+    m_viewZoom = 1;
+    m_viewPanX = m_viewPanY = 0;
+}
+
+Rect App::viewerFitRect() const
 {
     const float W = Renderer::width(), H = Renderer::height();
-    m_r.fillRect({0, 0, W, H}, Color(0, 0, 0, 225));
     if (m_viewerIndex >= m_viewerImages.size())
-        return;
+        return {0, 0, W, H};
     const ImageBlock &img = m_viewerImages[m_viewerIndex];
-
     float w, h;
-    fitImage(img.src_w, img.src_h, W - 100, H - 120, true, w, h);
+    fitImage(img.src_w, img.src_h, W, H, true, w, h);
     // Don't blow tiny images up past twice their size.
     if (img.src_w > 0 && w > img.src_w * 2) {
         h *= img.src_w * 2 / w;
         w = img.src_w * 2.0f;
     }
-    Rect r{std::floor(W / 2 - w / 2), std::floor((H - 50) / 2 - h / 2), w, h};
+    return {W / 2 - w / 2, H / 2 - h / 2, w, h};
+}
+
+void App::viewerPan(float dx, float dy)
+{
+    const float W = Renderer::width(), H = Renderer::height();
+    Rect fit = viewerFitRect();
+    // The picture's edges stop at the screen's (centred while smaller).
+    float mx = std::max(0.0f, (fit.w * m_viewZoom - W) / 2), my = std::max(0.0f, (fit.h * m_viewZoom - H) / 2);
+    m_viewPanX = std::clamp(m_viewPanX + dx, -mx, mx);
+    m_viewPanY = std::clamp(m_viewPanY + dy, -my, my);
+}
+
+void App::viewerZoomAt(float zoom, float x, float y)
+{
+    zoom = std::clamp(zoom, 1.0f, 6.0f);
+    // Keep the point under (x, y) where it is.
+    const float cx = Renderer::width() / 2 + m_viewPanX, cy = Renderer::height() / 2 + m_viewPanY;
+    const float k = zoom / m_viewZoom;
+    m_viewPanX += (x - cx) * (1 - k);
+    m_viewPanY += (y - cy) * (1 - k);
+    m_viewZoom = zoom;
+    viewerPan(0, 0);  // back inside the edges
+}
+
+void App::mediaTouch(const HidTouchScreenState &state, bool down)
+{
+    const float ui = Renderer::uiScale();
+    if (!m_settings.touch)
+        down = false;
+    if (down) {
+        m_mouseMode = false;
+        const float x = state.touches[0].x / ui, y = state.touches[0].y / ui;
+        if (state.count >= 2 && m_viewerOpen) {
+            // Pinch: zoom by how far apart the fingers are, at their middle,
+            // and move with it.
+            const float x1 = state.touches[1].x / ui, y1 = state.touches[1].y / ui;
+            const float dist = std::max(1.0f, std::hypot(x1 - x, y1 - y)), mx = (x + x1) / 2, my = (y + y1) / 2;
+            if (!m_pinching) {
+                m_pinching = true;
+                m_pinchDist0 = dist;
+                m_pinchZoom0 = m_viewZoom;
+                m_touching = true;
+                m_touchDragged = true;  // not a tap
+            } else {
+                viewerPan(mx - m_pinchX, my - m_pinchY);
+                viewerZoomAt(m_pinchZoom0 * dist / m_pinchDist0, mx, my);
+            }
+            m_pinchX = mx;
+            m_pinchY = my;
+            return;
+        }
+        if (m_pinching) {
+            // One finger left: carry on dragging from it.
+            m_pinching = false;
+            m_touchLastX = x;
+            m_touchLastY = y;
+            return;
+        }
+        if (!m_touching) {
+            m_touching = true;
+            m_touchDragged = false;
+            m_touchStartX = m_touchLastX = x;
+            m_touchStartY = m_touchLastY = y;
+            return;
+        }
+        if (!m_touchDragged && std::hypot(x - m_touchStartX, y - m_touchStartY) > 10)
+            m_touchDragged = true;
+        if (m_touchDragged && m_viewerOpen && m_viewZoom > 1.01f)
+            viewerPan(x - m_touchLastX, y - m_touchLastY);
+        m_touchLastX = x;
+        m_touchLastY = y;
+        return;
+    }
+    if (!m_touching)
+        return;
+    m_touching = false;
+    const bool pinched = m_pinching;
+    m_pinching = false;
+    if (m_touchDragged) {
+        // Unzoomed, a sideways swipe goes to the next or previous photo.
+        const float dx = m_touchLastX - m_touchStartX, dy = m_touchLastY - m_touchStartY;
+        if (m_viewerOpen && !pinched && m_viewZoom <= 1.01f && std::fabs(dx) > 80 && std::fabs(dx) > std::fabs(dy) * 1.5f)
+            viewerStep(dx < 0 ? 1 : -1);
+        return;
+    }
+    // A double tap on a photo zooms in there, or back out.
+    if (m_viewerOpen && m_lastTapAt && m_frameTime - m_lastTapAt < 320 &&
+        std::hypot(m_touchStartX - m_lastTapX, m_touchStartY - m_lastTapY) < 40 &&
+        !viewerCloseRect().contains(m_touchStartX, m_touchStartY) &&
+        !viewerSaveRect().contains(m_touchStartX, m_touchStartY)) {
+        m_lastTapAt = 0;
+        viewerZoomAt(m_viewZoom > 1.01f ? 1.0f : 2.5f, m_touchStartX, m_touchStartY);
+        return;
+    }
+    m_lastTapAt = m_frameTime;
+    m_lastTapX = m_touchStartX;
+    m_lastTapY = m_touchStartY;
+    m_tapping = true;
+    tapAt(m_touchStartX, m_touchStartY);
+    m_tapping = false;
+}
+
+void App::drawViewer()
+{
+    const float W = Renderer::width(), H = Renderer::height();
+    m_r.fillRect({0, 0, W, H}, Color(0, 0, 0, 255));
+    if (m_viewerIndex >= m_viewerImages.size())
+        return;
+    const ImageBlock &img = m_viewerImages[m_viewerIndex];
+
+    // The whole screen, keeping its shape, then zoomed.
+    const Rect fit = viewerFitRect();
+    const float w = fit.w, h = fit.h;
+    const float zw = w * m_viewZoom, zh = h * m_viewZoom;
+    Rect r{std::floor(W / 2 + m_viewPanX - zw / 2), std::floor(H / 2 + m_viewPanY - zh / 2), zw, zh};
 
     float s = m_r.scale();
     int rw = std::min((int)std::ceil(w * s), ImageCache::kMaxImageSide);
@@ -7483,62 +9295,113 @@ void App::drawViewer()
     bool failed = false;
     GLuint full = !img.animated.empty() ? m_images.get(img.animated, &failed)
                                         : m_images.get(discord::cdn::sizedImageUrl(img.source, rw, rh), &failed);
+    // Zoomed in: a sharper copy, as big as we can hold (one size, so
+    // zooming doesn't fetch it again and again).
+    GLuint zoomed = 0;
+    if (m_viewZoom > 1.3f && img.animated.empty() && full) {
+        int zw2 = ImageCache::kMaxImageSide, zh2 = ImageCache::kMaxImageSide;
+        if (img.src_w > 0 && img.src_h > 0) {
+            float k = std::min(1.0f, (float)ImageCache::kMaxImageSide / std::max(img.src_w, img.src_h));
+            zw2 = std::max(1, (int)(img.src_w * k));
+            zh2 = std::max(1, (int)(img.src_h * k));
+        }
+        if (zw2 > rw || zh2 > rh)
+            zoomed = m_images.get(discord::cdn::sizedImageUrl(img.source, zw2, zh2));
+    }
+    if (zoomed)
+        full = zoomed;
     // While the big version loads, stretch the list-sized one.
     GLuint tex = full ? full : m_images.get(img.url);
     if (tex)
-        m_r.drawImage(tex, r, Shape::Rounded);
+        m_r.drawImage(tex, r, Shape::Rect);
     else
-        m_r.fillRoundRect(r, 6, col::bg_channels);
+        m_r.fillRect(r, Color(24, 25, 28));
     if (!full) {
         const char *label = failed ? "Couldn't load the full image" : "Loading...";
         float lw = m_r.measureText(label, 13);
-        Rect pill{W / 2 - lw / 2 - 12, r.y + r.h - 34, lw + 24, 24};
+        Rect pill{W / 2 - lw / 2 - 12, std::min(r.y + r.h, H) - 34, lw + 24, 24};
         m_r.fillRoundRect(pill, 12, Color(0, 0, 0, 170));
         m_r.drawText(pill.x + 12, pill.y + 4, label, 13, Color::hex(0xdcdee3));
     }
 
+    // The text and buttons fade a moment after the last tap or press.
+    const float a = mediaUiAlpha(false);
+    if (a <= 0)
+        return;
+    auto fade = [a](Color c) { return Color(c.r, c.g, c.b, (uint8_t)(c.a * a)); };
+    for (int k = 0; k < 14; k++) {
+        const uint8_t sh_a = (uint8_t)(150 * a * (1 - k / 14.0f));
+        m_r.fillRect({0, k * 6.0f, W, 6}, Color(0, 0, 0, sh_a));
+        m_r.fillRect({0, H - (k + 1) * 6.0f, W, 6}, Color(0, 0, 0, sh_a));
+    }
+    drawMediaButton(viewerCloseRect(), "close", a);
     std::string caption = img.name.empty() ? "Image" : img.name;
     if (m_viewerImages.size() > 1)
         caption += "   " + std::to_string(m_viewerIndex + 1) + " / " + std::to_string(m_viewerImages.size());
     caption = m_r.ellipsize(caption, kSmallSize, W / 2);
     // The viewer is always dark, whatever the theme.
-    m_r.drawText(24, H - 34, caption, kSmallSize, Color::hex(0xdcdee3));
-    std::string hint = m_mouseMode ? "(Click) Close"
-                       : m_viewerImages.size() > 1 ? "(Left/Right) Previous / next   (Y) Save   (B) Close"
-                                                   : "(Y) Save   (B) Close";
+    m_r.drawText(24, H - 34, caption, kSmallSize, fade(Color::hex(0xdcdee3)));
+    std::string hint = m_mouseMode ? "(Click) Show / hide   (Stick) Zoom   (Drag) Move"
+                       : m_viewerImages.size() > 1 ? "(Left/Right) Previous / next   (R-stick) Zoom   (Y) Save   (B) Close"
+                                                   : "(R-stick) Zoom   (Y) Save   (B) Close";
+    if (!m_mouseMode && m_viewZoom > 1.01f)
+        hint = "(L-stick) Move   (R-stick) Zoom   (R-stick click) Reset   (B) Close";
     if (!(img.spoiler && !m_revealed.count(img.source))) {
-        Rect sb = viewerSaveRect();
-        m_r.fillRoundRect(sb, 8, hovering(sb) ? col::accent_hover : col::accent);
-        const char *st = m_saver.busy() ? "Saving..." : "Save";
-        float stw = m_r.measureText(st, 15) + 24;
-        drawIcon("download", {sb.x + sb.w / 2 - stw / 2, sb.y + 8, 18, 18}, col::on_accent);
-        m_r.drawText(sb.x + sb.w / 2 - stw / 2 + 24, sb.y + 8, st, 15, col::on_accent);
+        drawMediaButton(viewerSaveRect(), "download", a);
     }
-    m_r.drawText(W - 24 - m_r.measureText(hint, kSmallSize), H - 34, hint, kSmallSize, Color::hex(0x959ba5));
+    m_r.drawText(W - 24 - m_r.measureText(hint, kSmallSize), H - 34, hint, kSmallSize, fade(Color::hex(0x959ba5)));
 }
 
 void App::drawHints(Rect area)
 {
     m_r.fillRect(area, col::bg_messages);
     std::string hints;
+    auto show = [&] {
+        // Too long at a bigger size: drop hints, keeping the first and last.
+        const std::string gap = "   ";
+        while (m_r.measureText(hints, 13) > area.w - 32) {
+            size_t last = hints.rfind(gap);
+            size_t before = last == std::string::npos || last == 0 ? std::string::npos : hints.rfind(gap, last - 1);
+            if (before == std::string::npos)
+                break;
+            hints.erase(before, last - before);
+        }
+        m_r.drawText(area.x + area.w - 18 - m_r.measureText(hints, 13), area.y + 7, hints, 13, col::faint);
+    };
     if (m_mouseMode) {
         hints = "Mouse mode   (Click) Open   (Stick / hold + drag) Scroll   (D-pad) Back to buttons";
-        m_r.drawText(area.x + area.w - 18 - m_r.measureText(hints, 13), area.y + 7, hints, 13, col::faint);
+        show();
         return;
     }
     if (m_emojiOpen) {
         hints = m_reactTo ? "(A) React   (L/R) Section   (X) Search   (B) Cancel"
                           : "(A) Add   (L/R) Section   (X) Search   (Y) Send   (B) Done";
-        m_r.drawText(area.x + area.w - 18 - m_r.measureText(hints, 13), area.y + 7, hints, 13, col::faint);
+        show();
         return;
     }
     if (m_statusMenuOpen) {
         hints = "(A) Set status   (Up/Down) Choose   (B) Close";
-        m_r.drawText(area.x + area.w - 18 - m_r.measureText(hints, 13), area.y + 7, hints, 13, col::faint);
+        show();
         return;
     }
     switch (m_pane) {
-    case Pane::Guilds: hints = "(A) Open   (Right) Channel list   (L/R) Server   (-) Settings   (+) Exit"; break;
+    case Pane::Guilds:
+        if (m_dmFocus && m_folderFocusFrom == m_guildIndex) {
+            const Channel *c = m_client.findChannel(m_dmFocus);
+            hints = (c ? c->label() : std::string("Direct message")) + "   (A) Open   (L/R) Server   (-) Settings   (+) Exit";
+        } else if (m_folderFocus && m_folderFocusFrom == m_guildIndex) {
+            // A folder: its name, then what A does.
+            std::string name;
+            for (const auto &f : m_client.guildFolders())
+                if (f.id == m_folderFocus)
+                    name = f.name;
+            hints = (name.empty() ? std::string("Folder") : name) +
+                    (m_openFolders.count(m_folderFocus) ? "   (A) Close folder" : "   (A) Open folder") +
+                    "   (L/R) Server   (-) Settings   (+) Exit";
+        } else {
+            hints = "(A) Open   (Right) Channel list   (L/R) Server   (-) Settings   (+) Exit";
+        }
+        break;
     case Pane::Channels:
         switch (m_panelFocus) {
         case PanelFocus::Disconnect: hints = "(A) Disconnect   (Up) Channels   (Down) Status   (B) Back"; break;
@@ -7589,7 +9452,15 @@ void App::drawHints(Rect area)
                         ? "Play video" : "View image";
                 break;
             case PartKind::Thread: a = "Open thread"; break;
-            case PartKind::Link: a = "Open link"; break;
+            case PartKind::Link: {
+                const auto &links = m_layout[sel].links;
+                const std::string url = m_selPart.index < links.size() ? links[m_selPart.index] : std::string();
+                discord::PlaceLink place;
+                a = url.rfind("user:", 0) == 0               ? "Profile"
+                    : discord::parsePlaceLink(url, place) ? "Go there"
+                                                          : "Open link";
+                break;
+            }
             case PartKind::Reaction: a = "React"; break;
             case PartKind::None: break;
             }
@@ -7616,5 +9487,5 @@ void App::drawHints(Rect area)
     }
         break;
     }
-    m_r.drawText(area.x + area.w - 18 - m_r.measureText(hints, 13), area.y + 7, hints, 13, col::faint);
+    show();
 }

@@ -4,12 +4,16 @@
 #include <cstdarg>
 #include <cstdio>
 #include <ctime>
+#include <deque>
 #include <mutex>
 
 #include <switch.h>
 
 static FILE *g_logFile;
 static std::mutex g_logMutex;
+static constexpr size_t kLogRecent = 24;  // lines kept for logRecent()
+static std::deque<std::string> g_logRecent;
+static uint64_t g_logCount;
 
 void logInit(const char *path)
 {
@@ -27,15 +31,40 @@ void logExit()
 void logf(const char *fmt, ...)
 {
     std::lock_guard<std::mutex> lock(g_logMutex);
+    const double now = (double)nowMs() / 1000.0;
+    va_list ap;
+    {
+        char line[400];  // on screen, the start of a very long line will do
+        int n = snprintf(line, sizeof(line), "[%.3f] ", now);
+        va_start(ap, fmt);
+        vsnprintf(line + n, sizeof(line) - n, fmt, ap);
+        va_end(ap);
+        for (char *c = line; *c; c++)
+            if (*c == '\n' || *c == '\r' || *c == '\t')
+                *c = ' ';
+        g_logRecent.emplace_back(line);
+        if (g_logRecent.size() > kLogRecent)
+            g_logRecent.pop_front();
+        g_logCount++;
+    }
     if (!g_logFile)
         return;
-    fprintf(g_logFile, "[%8.3f] ", (double)nowMs() / 1000.0);
-    va_list ap;
+    fprintf(g_logFile, "[%8.3f] ", now);
     va_start(ap, fmt);
     vfprintf(g_logFile, fmt, ap);
     va_end(ap);
     fputc('\n', g_logFile);
     fflush(g_logFile);
+}
+
+bool logRecent(uint64_t &seen, std::vector<std::string> &out)
+{
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    if (seen == g_logCount)
+        return false;
+    seen = g_logCount;
+    out.assign(g_logRecent.begin(), g_logRecent.end());
+    return true;
 }
 
 std::string base64Encode(const void *data, size_t size)

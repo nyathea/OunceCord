@@ -103,6 +103,7 @@ ICONS = {
     "headphone-off": "headphone-off",
     "phone-off": "phone-off",
     "home": "message-circle",
+    "message": ("message-circle", "fill"),
     "settings/appearance": "palette",
     "settings/time": "clock",
     "settings/input": "gamepad-2",
@@ -121,6 +122,67 @@ ICONS = {
     "lock": "lock",
     "file": "file",
 }
+
+
+# Logos for the accounts linked on a profile, from social-icons/, in their own
+# colours: Discord's name for the connection -> the file for dark themes, and
+# the one for the light theme where that differs.
+SOCIAL = "social-icons/images_platforms_img_"
+CONNECTIONS = {
+    "amazon-music": ("amazon_music",),
+    "battlenet": ("account_sync_battlenet_light_and_dark",),
+    "bluesky": ("account_sync_bluesky_light_and_dark",),
+    "bungie": ("bungie_dark", "bungie_light"),
+    "crunchyroll": ("account_sync_crunchyroll_light_and_dark",),
+    "domain": ("domain_dark", "domain_light"),
+    "ebay": ("account_sync_ebay_light_and_dark",),
+    "epicgames": ("account_sync_epic_dark_and_white", "account_sync_epic_light"),
+    "facebook": ("account_sync_facebook_light_and_dark",),
+    "github": ("account_sync_github_white", "account_sync_github_light"),
+    "instagram": ("account_sync_instagram_light_and_dark",),
+    "leagueoflegends": ("account_sync_league_of_legends_light_and_dark",),
+    "letterboxd": ("account_sync_letterboxd_dark", "account_sync_letterboxd_light"),
+    "mastodon": ("account_sync_mastodon_light_and_dark",),
+    "meta": ("meta_quest", "meta_quest_light"),
+    "meta-quest": ("meta_quest", "meta_quest_light"),
+    "paypal": ("account_sync_paypal_light_and_dark",),
+    "playstation": ("account_sync_playstation_white", "account_sync_playstation_light"),
+    "reddit": ("account_sync_reddit_light_and_dark",),
+    "riotgames": ("account_sync_riot_light_and_dark",),
+    "roblox": ("roblox_dark", "roblox_light"),
+    "samsung": ("account_sync_samsung_white", "account_sync_samsung_light_and_dark"),
+    "skype": ("account_sync_skype_light_and_dark",),
+    "spotify": ("account_sync_spotify_light_and_dark",),
+    "steam": ("account_sync_steam_white", "account_sync_steam_light"),
+    "tiktok": ("account_sync_tiktok_dark", "account_sync_tiktok_light"),
+    "twitch": ("account_sync_twitch_light_and_dark",),
+    "twitter": ("account_sync_x_dark", "account_sync_x_light"),
+    "xbox": ("account_sync_xbox_white", "account_sync_xbox_light"),
+    "youtube": ("account_sync_youtube_light_and_dark",),
+}
+
+
+def connection_svg(name):
+    with open(os.path.join(ROOT, SOCIAL + name + ".svg"), encoding="utf-8") as f:
+        svg = f.read()
+    # Instagram's trips up renderers: a <switch> that only wraps the picture,
+    # and spaces inside the picture's base64.
+    svg = re.sub(r"</?switch[^>]*>", "", svg)
+    return re.sub(r'base64,[^"]*', lambda m: re.sub(r"\s+", "", m[0]), svg)
+
+
+def connection_png(name):
+    """A connection's logo as a 64 px PNG, in its own colours."""
+    png = cairosvg.svg2png(bytestring=connection_svg(name).encode(), output_width=64, output_height=64)
+    out = io.BytesIO()
+    Image.open(io.BytesIO(png)).convert("RGBA").save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+
+def connection_entries(png=connection_png):
+    for conn, files in CONNECTIONS.items():
+        for suffix, name in zip(("", "/light"), files):
+            yield "icon/conn/" + conn + suffix, png(name)
 
 
 def icon_png(name, mode=None):
@@ -181,6 +243,7 @@ def main():
     for name, spec in ICONS.items():
         lucide, mode = spec if isinstance(spec, tuple) else (spec, None)
         entries.append(("icon/" + name, icon_png(lucide, mode)))
+    entries.extend(connection_entries())
     # "OCA1", count, then per entry: u16 name length, name, u32 size, data.
     blob = bytearray(b"OCA1" + struct.pack("<I", len(entries)))
     for name, data in entries:

@@ -14,11 +14,12 @@
 
 class Saver {
 public:
-    static constexpr size_t kMaxBytes = 50u << 20;
+    static constexpr size_t kMaxBytes = 50u << 20;        // pictures
+    static constexpr size_t kMaxVideoBytes = 500u << 20;  // videos (MP4, WebM)
 
     void start();
     void stop();
-    // url: an image URL on a host the image cache may fetch. name: a file
+    // url: an image (or video) URL on a host the image cache may fetch. name: a file
     // name to start from (the extension is fixed to match the data).
     void save(const std::string &url, const std::string &name);
     bool busy() const { return m_busy; }

@@ -48,6 +48,13 @@ std::string guildIconPath(const Guild &g, int size)
     return sized("/icons/" + std::to_string(g.id) + "/" + g.icon + ".png", size);
 }
 
+std::string guildBannerPath(const Guild &g, int size)
+{
+    if (g.banner.empty())
+        return {};
+    return sized("/banners/" + std::to_string(g.id) + "/" + g.banner + ".png", size);
+}
+
 std::string dmIconPath(const Channel &c, int size)
 {
     if (!c.icon.empty())

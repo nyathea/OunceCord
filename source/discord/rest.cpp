@@ -90,6 +90,8 @@ json::Value Identity::properties(bool ws) const
     p.set("release_channel", Value::string("stable"));
     p.set("client_version", Value::string(client_version));
     p.set("os_version", Value::string(os_version));
+    p.set("os_version_is_release", Value::boolean(true));
+    p.set("os_sdk_version", Value::string("24"));
     p.set("os_arch", Value::string("arm64"));
     p.set("app_arch", Value::string("arm64"));
     p.set("system_locale", Value::string(locale));
@@ -97,13 +99,12 @@ json::Value Identity::properties(bool ws) const
     p.set("client_launch_id", Value::string(launch_id));
     p.set("browser_user_agent", Value::string(userAgent()));
     p.set("browser_version", Value::string(electron_version));
-    p.set("os_sdk_version", Value::string("24"));
     p.set("client_build_number", Value::number(client_build_number));
     p.set("native_build_number", Value::number(native_build_number));
     p.set("client_event_source", Value());
     p.set("launch_signature", Value::string(launch_signature));
-    p.set("client_heartbeat_session_id", Value::string(heartbeat_session_id));
     p.set("client_app_state", Value::string("focused"));
+    p.set("client_heartbeat_session_id", Value::string(heartbeat_session_id));
     (void)ws;
     return p;
 }

@@ -29,18 +29,25 @@ std::string safeFilename(const std::string &name)
     return out;
 }
 
-std::string multipartBody(const std::string &boundary, const std::string &payload_json, const Upload &upload)
+std::string multipartBody(const std::string &boundary, const std::string &payload_json,
+                          const std::vector<Upload> &uploads)
 {
+    size_t total = payload_json.size() + 256;
+    for (const Upload &u : uploads)
+        total += u.data.size() + 256;
     std::string b;
-    b.reserve(upload.data.size() + payload_json.size() + 512);
+    b.reserve(total);
     b += "--" + boundary + "\r\n";
     b += "Content-Disposition: form-data; name=\"payload_json\"\r\n";
     b += "Content-Type: application/json\r\n\r\n";
     b += payload_json;
-    b += "\r\n--" + boundary + "\r\n";
-    b += "Content-Disposition: form-data; name=\"files[0]\"; filename=\"" + safeFilename(upload.filename) + "\"\r\n";
-    b += "Content-Type: " + upload.content_type + "\r\n\r\n";
-    b += upload.data;
+    for (size_t i = 0; i < uploads.size(); i++) {
+        b += "\r\n--" + boundary + "\r\n";
+        b += "Content-Disposition: form-data; name=\"files[" + std::to_string(i) + "]\"; filename=\"" +
+             safeFilename(uploads[i].filename) + "\"\r\n";
+        b += "Content-Type: " + uploads[i].content_type + "\r\n\r\n";
+        b += uploads[i].data;
+    }
     b += "\r\n--" + boundary + "--\r\n";
     return b;
 }

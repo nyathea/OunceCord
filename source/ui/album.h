@@ -7,9 +7,11 @@
 // leave files out. Duplicates are merged. Video clips are listed too.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -33,6 +35,7 @@ public:
         bool saved = false;    // from the Saved folder (any picture, named by the user)
         std::string name;      // saved: the file name
         bool video = false;    // an MP4 clip
+        bool sd = false;       // on the microSD card (else the console's memory)
 
         std::string label() const { return saved ? name : date.label(); }
         std::string uploadName() const { return saved ? name : video ? date.videoFileName() : date.fileName(); }
@@ -42,8 +45,17 @@ public:
     // Lists the screenshots (and clips when videos are on). False (with
     // error()) when none could be read.
     bool refresh();
+    // The same on a thread of its own: items() keeps what was found before
+    // until poll() (on the main thread) takes the new list. One at a time.
+    void refreshAsync();
+    // Takes a finished background listing; true when items() changed.
+    bool poll();
+    bool refreshing() const { return m_running; }
+    bool listed() const { return m_listed; }  // a listing has finished at least once
     void setVideos(bool on) { m_videos = on; }
     const std::vector<Item> &items() const { return m_items; }
+    // How many of items() are in the console's memory and on the microSD card.
+    void counts(int &system, int &sd) const;
     // Pictures in config::kSavedDir, newest first.
     bool refreshSaved();
     const std::vector<Item> &saved() const { return m_saved; }
@@ -59,6 +71,13 @@ public:
 private:
     std::mutex m_mutex;  // guards m_byKey and caps calls
     std::vector<Item> m_items, m_saved;
+    // Background listing.
+    std::thread m_thread;
+    std::atomic<bool> m_running{false}, m_done{false};
+    std::vector<Item> m_found;   // its result, for poll()
+    std::string m_foundError;
+    bool m_listed = false;
+    void list(bool videos, std::vector<Item> &items, std::string &error);
     std::string m_savedError;
     void index();  // rebuilds m_byKey; call with m_mutex held
     std::map<std::string, Item> m_byKey;

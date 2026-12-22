@@ -4,9 +4,11 @@
 #include "discord/reactions.h"
 
 #include <algorithm>
+#include <ctime>
 
 #include <switch.h>
 
+#include "util/crypto.h"
 #include "util/util.h"
 
 namespace discord {
@@ -45,6 +47,18 @@ void Client::update()
     }
     for (auto &fn : run)
         fn();
+    // Acks held back by the once-a-second limit.
+    for (auto it = m_ackPending.begin(); it != m_ackPending.end();) {
+        if (nowMs() - m_lastAck[it->first] < 1000) {
+            ++it;
+            continue;
+        }
+        const Snowflake cid = it->first, mid = it->second;
+        it = m_ackPending.erase(it);
+        m_lastAck[cid] = nowMs();
+        m_rest.request("POST", "/channels/" + std::to_string(cid) + "/messages/" + std::to_string(mid) + "/ack",
+                       "{\"token\":null}", [](const HttpResponse &) {});
+    }
     // The voice session expired: leave and join again for a new one.
     if (m_voice.takeRejoin() && inVoice()) {
         if (m_call.rejoins >= 3) {
@@ -340,18 +354,50 @@ void Client::handleReady(const json::Value &d)
         readPresences(list);
     for (const auto &g : d["guilds"].items())
         readPresences(g["presences"]);
-    const auto &folders = d["user_settings"]["guild_folders"];
-    if (folders.isArray() && folders.size()) {
-        std::vector<Snowflake> order;
-        for (const auto &f : folders.items())
-            for (const auto &gid : f["guild_ids"].items())
-                order.push_back(gid.asId());
-        std::stable_sort(m_guilds.begin(), m_guilds.end(), [&](const Guild &a, const Guild &b) {
-            auto ia = std::find(order.begin(), order.end(), a.id);
-            auto ib = std::find(order.begin(), order.end(), b.id);
-            return ia < ib;
-        });
+    // What's been read, and mutes. Versioned shapes ({entries: [...]}) or
+    // plain arrays, depending on the capabilities.
+    m_readStates.clear();
+    m_mutedGuilds.clear();
+    m_mutedChannels.clear();
+    {
+        const auto &rs = d["read_state"];
+        const auto &entries = rs.isArray() ? rs : rs["entries"];
+        for (const auto &e : entries.items()) {
+            if (e["read_state_type"].isNumber() && e["read_state_type"].asInt() != 0)
+                continue;  // not a channel's
+            ReadState &r = m_readStates[e["id"].asId()];
+            r.last_read = e["last_message_id"].asId();
+            r.mentions = (int)e["mention_count"].asInt();
+        }
+        const auto &gs = d["user_guild_settings"];
+        for (const auto &e : (gs.isArray() ? gs : gs["entries"]).items())
+            readGuildSettings(e);
     }
+    m_readVersion++;
+
+    // Folders and order: from the settings protobuf (what this client asks
+    // for), else the older JSON settings.
+    m_folderSettings.clear();
+    m_haveFolderSettings = readSettingsProto(d["user_settings_proto"].str());
+    const auto &folders = d["user_settings"]["guild_folders"];
+    if (!m_haveFolderSettings && folders.isArray() && folders.size()) {
+        for (const auto &f : folders.items()) {
+            GuildFolder gf;
+            gf.id = f["id"].isNull() ? 0 : (int64_t)f["id"].asInt();
+            gf.name = f["name"].str();
+            if (!f["color"].isNull()) {
+                gf.color = (uint32_t)f["color"].asInt();
+                gf.has_color = true;
+            }
+            for (const auto &gid : f["guild_ids"].items())
+                gf.guilds.push_back(gid.asId());
+            m_folderSettings.push_back(std::move(gf));
+        }
+        m_haveFolderSettings = true;
+    }
+    applyGuildOrder();
+    logf("client: %zu server folders", (size_t)std::count_if(m_folders.begin(), m_folders.end(),
+                                                               [](const GuildFolder &f) { return f.id != 0; }));
 
     for (const auto &c : d["private_channels"].items()) {
         Channel ch;
@@ -375,13 +421,197 @@ void Client::handleReady(const json::Value &d)
          m_dms.size());
 }
 
+namespace {
+
+// Just enough of protobuf's wire format to read the settings.
+struct Proto {
+    const uint8_t *p, *end;
+    bool ok = true;
+    bool more() const { return ok && p < end; }
+    uint64_t varint()
+    {
+        uint64_t v = 0;
+        for (int shift = 0; shift < 64; shift += 7) {
+            if (p >= end) {
+                ok = false;
+                return 0;
+            }
+            uint8_t b = *p++;
+            v |= (uint64_t)(b & 0x7f) << shift;
+            if (!(b & 0x80))
+                return v;
+        }
+        ok = false;
+        return v;
+    }
+    uint64_t fixed64()
+    {
+        if (end - p < 8) {
+            ok = false;
+            return 0;
+        }
+        uint64_t v = 0;
+        for (int i = 7; i >= 0; i--)
+            v = v << 8 | p[i];
+        p += 8;
+        return v;
+    }
+    Proto bytes()
+    {
+        uint64_t n = varint();
+        if (!ok || n > (uint64_t)(end - p)) {
+            ok = false;
+            return {p, p, false};
+        }
+        Proto sub{p, p + n};
+        p += n;
+        return sub;
+    }
+    void skip(int wire)
+    {
+        switch (wire) {
+        case 0: varint(); break;
+        case 1: if (end - p < 8) ok = false; else p += 8; break;
+        case 2: bytes(); break;
+        case 5: if (end - p < 4) ok = false; else p += 4; break;
+        default: ok = false;
+        }
+    }
+    // A wrapper message (Int64Value, StringValue...): its field 1.
+    uint64_t wrappedVarint()
+    {
+        uint64_t v = 0;
+        while (more()) {
+            uint64_t key = varint();
+            if (key == (1 << 3 | 0))
+                v = varint();
+            else
+                skip((int)(key & 7));
+        }
+        return v;
+    }
+    std::string wrappedString()
+    {
+        std::string s;
+        while (more()) {
+            uint64_t key = varint();
+            if (key == (1 << 3 | 2)) {
+                Proto b = bytes();
+                s.assign((const char *)b.p, b.end - b.p);
+            } else {
+                skip((int)(key & 7));
+            }
+        }
+        return s;
+    }
+};
+
+}  // namespace
+
+bool Client::readSettingsProto(const std::string &base64)
+{
+    std::string raw;
+    if (base64.empty() || !crypto::base64Decode(base64, raw))
+        return false;
+    // PreloadedUserSettings, field 14: GuildFolders { 1: repeated GuildFolder,
+    // 2: guild_positions }. GuildFolder { 1: guild_ids (fixed64), 2: id
+    // (Int64Value), 3: name (StringValue), 4: color (UInt64Value) }.
+    Proto top{(const uint8_t *)raw.data(), (const uint8_t *)raw.data() + raw.size()};
+    bool found = false;
+    std::vector<GuildFolder> out;
+    while (top.more()) {
+        uint64_t key = top.varint();
+        if (key != (14 << 3 | 2)) {
+            top.skip((int)(key & 7));
+            continue;
+        }
+        found = true;
+        out.clear();
+        Proto gfs = top.bytes();
+        while (gfs.more()) {
+            uint64_t k = gfs.varint();
+            if (k != (1 << 3 | 2)) {
+                gfs.skip((int)(k & 7));
+                continue;
+            }
+            Proto f = gfs.bytes();
+            GuildFolder gf;
+            while (f.more()) {
+                uint64_t fk = f.varint();
+                switch (fk) {
+                case 1 << 3 | 2: {  // packed guild ids
+                    Proto ids = f.bytes();
+                    while (ids.more())
+                        gf.guilds.push_back(ids.fixed64());
+                    break;
+                }
+                case 1 << 3 | 1: gf.guilds.push_back(f.fixed64()); break;
+                case 2 << 3 | 2: { Proto w = f.bytes(); gf.id = (int64_t)w.wrappedVarint(); break; }
+                case 3 << 3 | 2: { Proto w = f.bytes(); gf.name = w.wrappedString(); break; }
+                case 4 << 3 | 2: {
+                    Proto w = f.bytes();
+                    gf.color = (uint32_t)w.wrappedVarint();
+                    gf.has_color = true;
+                    break;
+                }
+                default: f.skip((int)(fk & 7));
+                }
+            }
+            if (!gf.guilds.empty())
+                out.push_back(std::move(gf));
+        }
+    }
+    if (!top.ok)
+        logf("client: couldn't read the settings protobuf");
+    if (!found || !top.ok)
+        return false;
+    m_folderSettings = std::move(out);
+    return true;
+}
+
+// Puts guilds() in the order of the folders, and m_folders to match: servers
+// the settings don't list yet (just joined) go at the top, as Discord does.
+void Client::applyGuildOrder()
+{
+    std::set<Snowflake> have, listed;
+    for (const auto &g : m_guilds)
+        have.insert(g.id);
+    m_folders.clear();
+    for (const auto &f : m_folderSettings) {
+        GuildFolder gf = f;
+        gf.guilds.clear();
+        for (Snowflake id : f.guilds)
+            if (have.count(id) && listed.insert(id).second)
+                gf.guilds.push_back(id);
+        if (!gf.guilds.empty())
+            m_folders.push_back(std::move(gf));
+    }
+    std::vector<GuildFolder> fresh;
+    for (const auto &g : m_guilds)
+        if (!listed.count(g.id)) {
+            GuildFolder gf;
+            gf.guilds.push_back(g.id);
+            fresh.push_back(std::move(gf));
+        }
+    // Without settings, READY's order; with them, new servers first.
+    m_folders.insert(m_haveFolderSettings ? m_folders.begin() : m_folders.end(), fresh.begin(), fresh.end());
+    std::map<Snowflake, size_t> rank;
+    for (const auto &f : m_folders)
+        for (Snowflake id : f.guilds)
+            rank.emplace(id, rank.size());
+    std::stable_sort(m_guilds.begin(), m_guilds.end(),
+                     [&](const Guild &a, const Guild &b) { return rank[a.id] < rank[b.id]; });
+}
+
 void Client::handleGuildCreate(const json::Value &d)
 {
     Snowflake id = d["id"].asId();
     Guild *g = findGuild(id);
+    bool added = false;
     if (!g) {
         m_guilds.emplace_back();
         g = &m_guilds.back();
+        added = true;
     }
     std::vector<Snowflake> roles = g->my_roles;
     g->applyJson(d);
@@ -394,6 +624,8 @@ void Client::handleGuildCreate(const json::Value &d)
                 g->my_roles.push_back(r.asId());
         }
     }
+    if (added)
+        applyGuildOrder();
     m_structureVersion++;
 }
 
@@ -435,12 +667,150 @@ void Client::handleChannelDelete(const json::Value &d)
     m_structureVersion++;
 }
 
+namespace {
+
+// Whether a mute (muted + mute_config) is still on: until its end time, if
+// it has one. Times are compared as ISO 8601 text in UTC.
+bool muteOn(const json::Value &e)
+{
+    if (!e["muted"].asBool())
+        return false;
+    std::string end = e["mute_config"]["end_time"].str();
+    if (end.empty())
+        return true;
+    time_t now = time(nullptr);
+    struct tm tm;
+    gmtime_r(&now, &tm);
+    char buf[32];
+    strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%S", &tm);
+    return end.compare(0, 19, buf) > 0;
+}
+
+}  // namespace
+
+void Client::readGuildSettings(const json::Value &e)
+{
+    const Snowflake gid = e["guild_id"].asId();  // 0 for DMs
+    if (muteOn(e))
+        m_mutedGuilds.insert(gid);
+    else
+        m_mutedGuilds.erase(gid);
+    for (const auto &o : e["channel_overrides"].items()) {
+        const Snowflake cid = o["channel_id"].asId();
+        if (muteOn(o))
+            m_mutedChannels.insert(cid);
+        else
+            m_mutedChannels.erase(cid);
+    }
+}
+
+bool Client::guildMuted(Snowflake guild_id)
+{
+    return guild_id && m_mutedGuilds.count(guild_id);
+}
+
+bool Client::muted(const Channel &c)
+{
+    if (m_mutedChannels.count(c.id) || (c.parent_id && m_mutedChannels.count(c.parent_id)))
+        return true;
+    return guildMuted(c.guild_id);
+}
+
+bool Client::unread(const Channel &c)
+{
+    if (!c.isDm() && c.type != ChannelType_GuildText && c.type != ChannelType_GuildVoice &&
+        c.type != ChannelType_GuildAnnouncement)
+        return false;
+    if (!c.last_message_id)
+        return false;
+    auto it = m_readStates.find(c.id);
+    // Never opened: only DMs count (servers have years of those).
+    if (it == m_readStates.end())
+        return c.isDm();
+    return c.last_message_id > it->second.last_read;
+}
+
+bool Client::guildUnread(Guild &g)
+{
+    if (guildMuted(g.id))
+        return false;
+    for (const auto &c : g.channels)
+        if (unread(c) && !muted(c) && canView(c))
+            return true;
+    return false;
+}
+
+int Client::guildMentions(Guild &g)
+{
+    int n = 0;
+    for (const auto &c : g.channels)
+        if (int m = mentions(c.id); m && canView(c))
+            n += m;
+    return n;
+}
+
+int Client::dmMentions()
+{
+    int n = 0;
+    for (const auto &c : m_dms)
+        n += mentions(c.id);
+    return n;
+}
+
+void Client::ack(Snowflake channel_id, Snowflake message_id)
+{
+    ReadState &r = m_readStates[channel_id];
+    if (message_id <= r.last_read && !r.mentions && !m_ackPending.count(channel_id))
+        return;
+    if (message_id > r.last_read)
+        r.last_read = message_id;
+    r.mentions = 0;
+    m_readVersion++;
+    const uint64_t now = nowMs();
+    uint64_t &last = m_lastAck[channel_id];
+    if (last && now - last < 1000) {
+        m_ackPending[channel_id] = r.last_read;  // sent from update()
+        return;
+    }
+    last = now;
+    m_ackPending.erase(channel_id);
+    m_rest.request("POST",
+                   "/channels/" + std::to_string(channel_id) + "/messages/" + std::to_string(r.last_read) + "/ack",
+                   "{\"token\":null}", [](const HttpResponse &) {});
+}
+
+bool Client::mentionsMe(const json::Value &d)
+{
+    if (d["mention_everyone"].asBool())
+        return true;
+    for (const auto &u : d["mentions"].items())
+        if (u["id"].asId() == m_me.id)
+            return true;
+    if (Guild *g = findGuild(d["guild_id"].asId()))
+        for (const auto &r : d["mention_roles"].items())
+            if (std::find(g->my_roles.begin(), g->my_roles.end(), r.asId()) != g->my_roles.end())
+                return true;
+    return false;
+}
+
 void Client::handleMessageCreate(const json::Value &d)
 {
     Message m = Message::fromJson(d);
     if (d["member"].isObject())
         if (Guild *g = findGuild(m.guild_id))
             g->setMember(d["member"], m.author.id);
+    // Unread: our own messages are read; others' may mention us (every DM
+    // message counts as one, as in Discord).
+    if (m.author.id == m_me.id) {
+        ReadState &r = m_readStates[m.channel_id];
+        r.last_read = std::max(r.last_read, m.id);
+        r.mentions = 0;
+    } else if (d["guild_id"].isNull() || mentionsMe(d)) {
+        Channel *c = findChannel(m.channel_id);
+        if (!c || !muted(*c) || mentionsMe(d))
+            m_readStates[m.channel_id].mentions++;
+    }
+    m_readVersion++;
     if (Channel *c = findChannel(m.channel_id)) {
         c->last_message_id = m.id;
         if (c->isDm()) {
@@ -473,6 +843,10 @@ void Client::handleMessageCreate(const json::Value &d)
                           tit->second.end());
 
     auto it = m_messages.find(m.channel_id);
+    if (it != m_messages.end() && it->second.has_newer) {
+        it->second.missed = true;  // loadNewer gets to it
+        return;
+    }
     if (it == m_messages.end() || !it->second.loaded)
         return;
     auto &list = it->second.messages;
@@ -611,8 +985,32 @@ void Client::onDispatch(const std::string &type, const json::Value &d)
             m_guilds.erase(std::remove_if(m_guilds.begin(), m_guilds.end(),
                                           [id](const Guild &g) { return g.id == id; }),
                            m_guilds.end());
+            applyGuildOrder();
         }
         m_structureVersion++;
+    } else if (type == "MESSAGE_ACK") {
+        // Read on another device (or our own ack echoed back).
+        ReadState &r = m_readStates[d["channel_id"].asId()];
+        r.last_read = std::max(r.last_read, d["message_id"].asId());
+        r.mentions = d["mention_count"].isNumber() ? (int)d["mention_count"].asInt() : 0;
+        m_readVersion++;
+    } else if (type == "CHANNEL_UNREAD_UPDATE") {
+        // The latest message of a server's channels (after subscribing).
+        for (const auto &u : d["channel_unread_updates"].items())
+            if (Channel *c = findChannel(u["id"].asId()))
+                c->last_message_id = std::max(c->last_message_id, u["last_message_id"].asId());
+        m_readVersion++;
+    } else if (type == "USER_GUILD_SETTINGS_UPDATE") {
+        readGuildSettings(d);
+        m_readVersion++;
+    } else if (type == "USER_SETTINGS_PROTO_UPDATE") {
+        // Folders changed on another device (type 1 is the main settings).
+        const auto &s = d["settings"];
+        if (s["type"].asInt() == 1 && readSettingsProto(s["proto"].str())) {
+            m_haveFolderSettings = true;
+            applyGuildOrder();
+            m_structureVersion++;
+        }
     } else if (type == "GUILD_ROLE_CREATE" || type == "GUILD_ROLE_UPDATE") {
         if (Guild *g = findGuild(d["guild_id"].asId())) {
             const auto &r = d["role"];
@@ -749,12 +1147,15 @@ void Client::loadMessages(Snowflake channel_id)
         return;
     cm.loading = true;
     cm.error.clear();
+    const uint64_t request = cm.request = ++m_lastRequest;
     std::weak_ptr<bool> alive = m_alive;
     m_rest.request("GET", "/channels/" + std::to_string(channel_id) + "/messages?limit=50", "",
-                   [this, alive, channel_id](const HttpResponse &res) {
+                   [this, alive, channel_id, request](const HttpResponse &res) {
                        if (alive.expired())
                            return;
                        ChannelMessages &cm = m_messages[channel_id];
+                       if (cm.request != request)
+                           return;
                        cm.loading = false;
                        json::Value v;
                        if (res.status != 200 || !json::parse(res.body, v) || !v.isArray()) {
@@ -797,14 +1198,17 @@ void Client::loadOlder(Snowflake channel_id)
     if (!before)
         return;
     cm.loading = true;
+    const uint64_t request = cm.request = ++m_lastRequest;
     std::weak_ptr<bool> alive = m_alive;
     m_rest.request("GET",
                    "/channels/" + std::to_string(channel_id) + "/messages?limit=50&before=" +
                        std::to_string(before),
-                   "", [this, alive, channel_id](const HttpResponse &res) {
+                   "", [this, alive, channel_id, request](const HttpResponse &res) {
                        if (alive.expired())
                            return;
                        ChannelMessages &cm = m_messages[channel_id];
+                       if (cm.request != request)
+                           return;
                        cm.loading = false;
                        json::Value v;
                        if (res.status != 200 || !json::parse(res.body, v) || !v.isArray()) {
@@ -822,6 +1226,112 @@ void Client::loadOlder(Snowflake channel_id)
                        cm.reached_start = v.size() < 50;
                        requestMembers(channel_id);
                        m_messagesVersion++;
+                   });
+}
+
+void Client::loadAround(Snowflake channel_id, Snowflake message_id)
+{
+    ChannelMessages &cm = m_messages[channel_id];
+    cm.messages.clear();
+    cm.loading = true;
+    cm.loaded = false;
+    cm.reached_start = false;
+    cm.has_newer = true;
+    cm.missed = false;
+    cm.older_retry_at = 0;
+    cm.error.clear();
+    m_messagesVersion++;
+    const uint64_t request = cm.request = ++m_lastRequest;
+    std::weak_ptr<bool> alive = m_alive;
+    m_rest.request("GET",
+                   "/channels/" + std::to_string(channel_id) + "/messages?limit=50&around=" +
+                       std::to_string(message_id),
+                   "", [this, alive, channel_id, request](const HttpResponse &res) {
+                       if (alive.expired())
+                           return;
+                       ChannelMessages &cm = m_messages[channel_id];
+                       if (cm.request != request)
+                           return;
+                       cm.loading = false;
+                       json::Value v;
+                       if (res.status != 200 || !json::parse(res.body, v) || !v.isArray() || v.size() == 0) {
+                           logf("client: couldn't load around a message (HTTP %d)", res.status);
+                           cm.has_newer = false;
+                           loadMessages(channel_id);
+                           return;
+                       }
+                       for (size_t i = v.size(); i-- > 0;)
+                           cm.messages.push_back(Message::fromJson(v[i]));
+                       // At the present already, if this has the channel's latest.
+                       Channel *c = findChannel(channel_id);
+                       cm.has_newer = cm.missed || !c || !c->last_message_id ||
+                                      cm.messages.back().id < c->last_message_id;
+                       cm.loaded = true;
+                       requestMembers(channel_id);
+                       m_messagesVersion++;
+                   });
+}
+
+void Client::loadNewer(Snowflake channel_id)
+{
+    ChannelMessages &cm = m_messages[channel_id];
+    if (!cm.loaded || cm.loading || !cm.has_newer || cm.messages.empty() || nowMs() < cm.older_retry_at)
+        return;
+    cm.loading = true;
+    cm.missed = false;
+    const uint64_t request = cm.request = ++m_lastRequest;
+    std::weak_ptr<bool> alive = m_alive;
+    m_rest.request("GET",
+                   "/channels/" + std::to_string(channel_id) + "/messages?limit=50&after=" +
+                       std::to_string(cm.messages.back().id),
+                   "", [this, alive, channel_id, request](const HttpResponse &res) {
+                       if (alive.expired())
+                           return;
+                       ChannelMessages &cm = m_messages[channel_id];
+                       if (cm.request != request)
+                           return;
+                       cm.loading = false;
+                       json::Value v;
+                       if (res.status != 200 || !json::parse(res.body, v) || !v.isArray()) {
+                           cm.older_retry_at = nowMs() + 5000;
+                           return;
+                       }
+                       Snowflake newest = cm.messages.empty() ? 0 : cm.messages.back().id;
+                       for (size_t i = v.size(); i-- > 0;) {
+                           Message m = Message::fromJson(v[i]);
+                           if (m.id > newest)
+                               cm.messages.push_back(std::move(m));
+                       }
+                       // Caught up, unless one came in while this was loading.
+                       cm.has_newer = v.size() >= 50 || cm.missed;
+                       requestMembers(channel_id);
+                       m_messagesVersion++;
+                   });
+}
+
+void Client::jumpToLatest(Snowflake channel_id)
+{
+    auto it = m_messages.find(channel_id);
+    if (it == m_messages.end() || !it->second.has_newer)
+        return;
+    ChannelMessages &cm = it->second;
+    cm.messages.clear();
+    cm.has_newer = cm.missed = cm.loaded = cm.loading = cm.reached_start = false;
+    m_messagesVersion++;
+    loadMessages(channel_id);
+}
+
+void Client::fetchChannel(Snowflake channel_id, std::function<void(bool ok)> done)
+{
+    std::weak_ptr<bool> alive = m_alive;
+    m_rest.request("GET", "/channels/" + std::to_string(channel_id), "",
+                   [this, alive, channel_id, done = std::move(done)](const HttpResponse &res) {
+                       if (alive.expired())
+                           return;
+                       json::Value v;
+                       if (res.status == 200 && json::parse(res.body, v) && v.isObject())
+                           handleChannelUpsert(v);
+                       done(findChannel(channel_id) != nullptr);
                    });
 }
 
@@ -949,7 +1459,13 @@ void Client::setPresenceFrom(const json::Value &p, Snowflake user_id)
     for (const auto &a : p["activities"].items()) {
         int type = (int)a["type"].asInt();
         if (type == 4) {
-            std::string emoji = a["emoji"]["id"].asId() ? std::string() : a["emoji"]["name"].str();
+            // A server's emote is kept as its <:name:id> token, so it's drawn
+            // as a picture like in messages.
+            const json::Value &e = a["emoji"];
+            std::string emoji = e["name"].str();
+            if (Snowflake id = e["id"].asId())
+                emoji = std::string(e["animated"].asBool() ? "<a:" : "<:") + (emoji.empty() ? "emote" : emoji) + ":" +
+                        std::to_string(id) + ">";
             std::string text = a["state"].str();
             out.custom = emoji.empty() ? text : text.empty() ? emoji : emoji + " " + text;
             continue;
@@ -1013,10 +1529,10 @@ const Presence *Client::presenceOf(Snowflake user_id, Snowflake guild_id, const 
     return it == m_presences.end() ? nullptr : &it->second;
 }
 
-void Client::sendMessage(Snowflake channel_id, const std::string &content, const Upload *upload,
+void Client::sendMessage(Snowflake channel_id, const std::string &content, const std::vector<Upload> &uploads,
                          Snowflake reply_to)
 {
-    if (content.empty() && !upload)
+    if (content.empty() && uploads.empty())
         return;
     if (Channel *c = findChannel(channel_id)) {
         if (sendCooldownMs(*c) > 0)
@@ -1039,8 +1555,10 @@ void Client::sendMessage(Snowflake channel_id, const std::string &content, const
     pending.content = content;
     pending.nonce = nonce;
     pending.pending = true;
-    if (upload)
-        pending.uploading = upload->filename;
+    if (uploads.size() == 1)
+        pending.uploading = uploads[0].filename;
+    else if (!uploads.empty())
+        pending.uploading = std::to_string(uploads.size()) + " files";
     if (const Message *ref = reply_to ? findMessage(channel_id, reply_to) : nullptr) {
         pending.has_reply = true;
         pending.reply_author = ref->author.displayName();
@@ -1048,6 +1566,7 @@ void Client::sendMessage(Snowflake channel_id, const std::string &content, const
         pending.reply_content = ref->content;
         pending.mention_names = ref->mention_names;
     }
+    jumpToLatest(channel_id);  // it goes after the latest, not where we're reading
     cm.messages.push_back(pending);
     m_messagesVersion++;
 
@@ -1068,24 +1587,26 @@ void Client::sendMessage(Snowflake channel_id, const std::string &content, const
     }
     std::string request_body;
     HttpHeaders extra = {{"X-Context-Properties", base64Encode(std::string("{\"location\":\"chat_input\"}"))}};
-    if (upload) {
-        json::Value att = json::Value::object();
-        att.set("id", json::Value::string("0"));
-        att.set("filename", json::Value::string(safeFilename(upload->filename)));
+    if (!uploads.empty()) {
         json::Value list = json::Value::array();
-        list.push(std::move(att));
+        for (size_t i = 0; i < uploads.size(); i++) {
+            json::Value att = json::Value::object();
+            att.set("id", json::Value::string(std::to_string(i)));
+            att.set("filename", json::Value::string(safeFilename(uploads[i].filename)));
+            list.push(std::move(att));
+        }
         body.set("attachments", std::move(list));
         unsigned char rnd[16];
         randomBytes(rnd, sizeof(rnd));
         std::string boundary = multipartBoundary(rnd);
-        request_body = multipartBody(boundary, body.dump(), *upload);
+        request_body = multipartBody(boundary, body.dump(), uploads);
         extra.emplace_back("Content-Type", "multipart/form-data; boundary=" + boundary);
     } else {
         request_body = body.dump();
     }
 
     std::weak_ptr<bool> alive = m_alive;
-    bool with_file = upload != nullptr;
+    bool with_file = !uploads.empty();
     if (with_file)
         m_uploads++;
     m_rest.request(
@@ -1211,6 +1732,10 @@ void Client::requestMembers(Snowflake channel_id)
 void Client::reloadMessages(Snowflake channel_id, bool force)
 {
     ChannelMessages &cm = m_messages[channel_id];
+    if (cm.has_newer) {
+        cm.missed = true;  // reading older messages: keep them, and catch up from there
+        return;
+    }
     uint64_t now = nowMs();
     if (cm.loading || (!force && now < cm.reload_at))
         return;

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "discord/profile.h"
 
+#include "util/util.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -35,6 +37,9 @@ bool parseProfile(const json::Value &v, Snowflake user_id, Snowflake guild_id, U
     const json::Value &up = v["user_profile"];
     const json::Value &gp = v["guild_member_profile"];
 
+    out.user = User::fromJson(user);
+    if (guild_id)
+        out.nick = v["guild_member"]["nick"].str();
     out.bio = up["bio"].str(user["bio"].str());
     out.pronouns = up["pronouns"].str();
     std::string banner = up["banner"].str(user["banner"].str());
@@ -75,6 +80,7 @@ bool parseProfile(const json::Value &v, Snowflake user_id, Snowflake guild_id, U
         UserProfile::Connection conn;
         conn.type = c["type"].str();
         conn.name = c["name"].str();
+        conn.id = c["id"].str();
         conn.verified = c["verified"].asBool();
         if (!conn.type.empty() && !conn.name.empty())
             out.connections.push_back(conn);
@@ -117,6 +123,53 @@ std::string connectionName(const std::string &type)
     if (!s.empty() && s[0] >= 'a' && s[0] <= 'z')
         s[0] = (char)(s[0] - 'a' + 'A');
     return s;
+}
+
+static bool isHostname(const std::string &s)
+{
+    if (s.empty() || s.front() == '.' || s.back() == '.' || s.find('.') == std::string::npos)
+        return false;
+    for (char c : s)
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'))
+            return false;
+    return true;
+}
+
+std::string connectionUrl(const UserProfile::Connection &conn)
+{
+    static const struct { const char *type, *before, *after; bool by_id; } pages[] = {
+        {"bluesky", "https://bsky.app/profile/", "", false},
+        {"ebay", "https://www.ebay.com/usr/", "", false},
+        {"github", "https://github.com/", "", false},
+        {"instagram", "https://www.instagram.com/", "", false},
+        {"paypal", "https://www.paypal.me/", "", false},
+        {"reddit", "https://www.reddit.com/user/", "", false},
+        {"roblox", "https://www.roblox.com/users/", "/profile", true},
+        {"spotify", "https://open.spotify.com/user/", "", true},
+        {"steam", "https://steamcommunity.com/profiles/", "", true},
+        {"tiktok", "https://www.tiktok.com/@", "", false},
+        {"twitch", "https://www.twitch.tv/", "", false},
+        {"twitter", "https://x.com/", "", false},
+        {"youtube", "https://www.youtube.com/channel/", "", true},
+    };
+    for (const auto &p : pages)
+        if (conn.type == p.type) {
+            std::string who = p.by_id ? conn.id : conn.name;
+            if (!p.by_id && !who.empty() && who[0] == '@')
+                who.erase(0, 1);
+            return who.empty() ? std::string() : p.before + urlEncode(who) + p.after;
+        }
+    if (conn.type == "domain")
+        return isHostname(conn.name) ? "https://" + conn.name : std::string();
+    if (conn.type == "mastodon") {
+        // "user@instance", maybe with an @ in front.
+        std::string who = !conn.name.empty() && conn.name[0] == '@' ? conn.name.substr(1) : conn.name;
+        size_t at = who.find('@');
+        if (at == std::string::npos || at == 0 || !isHostname(who.substr(at + 1)))
+            return {};
+        return "https://" + who.substr(at + 1) + "/@" + urlEncode(who.substr(0, at));
+    }
+    return {};
 }
 
 static std::string dateText(int y, int m, int d, DateFormat f)

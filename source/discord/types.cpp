@@ -147,6 +147,8 @@ void Guild::applyJson(const json::Value &v)
         owner_id = props["owner_id"].asId();
     if (props.has("icon"))
         icon = props["icon"].str();
+    if (props.has("banner"))
+        banner = props["banner"].str();
     if (props.has("premium_tier"))
         premium_tier = (int)props["premium_tier"].asInt();
     unavailable = v["unavailable"].asBool();
@@ -458,6 +460,50 @@ Message Message::fromJson(const json::Value &v)
     m.embed_count = (int)v["embeds"].size();
     for (const auto &e : v["embeds"].items()) {
         const std::string &type = e["type"].asString();
+        // Anything with words is a card; image and GIF links are pictures.
+        if (type != "image" && type != "gifv" &&
+            (e.has("title") || e.has("description") || e.has("author") || e.has("fields") || e.has("footer") ||
+             e.has("provider"))) {
+            if (m.embeds.size() >= 5)
+                continue;
+            auto media = [](const json::Value &j) {
+                EmbedMedia em;
+                em.url = j["proxy_url"].str();
+                if (em.url.empty())
+                    em.url = j["url"].str();
+                em.width = (int)j["width"].asInt();
+                em.height = (int)j["height"].asInt();
+                return em;
+            };
+            Embed em;
+            em.type = type;
+            em.url = e["url"].str();
+            em.title = e["title"].str();
+            em.description = e["description"].str();
+            em.provider = e["provider"]["name"].str();
+            em.provider_url = e["provider"]["url"].str();
+            em.author = e["author"]["name"].str();
+            em.author_url = e["author"]["url"].str();
+            em.footer = e["footer"]["text"].str();
+            if (e.has("color") && !e["color"].isNull()) {
+                em.color = (uint32_t)e["color"].asInt();
+                em.has_color = true;
+            }
+            em.thumbnail = media(e["thumbnail"]);
+            em.image = media(e["image"]);
+            em.video = e["video"]["proxy_url"].str();
+            for (const auto &f : e["fields"].items()) {
+                if (em.fields.size() >= 12)
+                    break;
+                EmbedField ef;
+                ef.name = f["name"].str();
+                ef.value = f["value"].str();
+                ef.inline_ = f["inline"].asBool();
+                em.fields.push_back(std::move(ef));
+            }
+            m.embeds.push_back(std::move(em));
+            continue;
+        }
         // Image and GIF links: the thumbnail is the picture (a still for gifv).
         // Other embeds: their large image, if any.
         const json::Value &img = (type == "image" || type == "gifv") ? e["thumbnail"] : e["image"];
@@ -476,6 +522,10 @@ Message Message::fromJson(const json::Value &v)
             if (ei.gifv) {
                 ei.video_url = e["video"]["url"].str();
                 ei.animated_url = gifvAnimatedUrl(ei.video_url);
+                // No GIF to fetch (Klipy): play the MP4 itself as a GIF,
+                // through Discord's media proxy.
+                if (ei.animated_url.empty())
+                    ei.animated_url = e["video"]["proxy_url"].str();
             }
             m.embed_images.push_back(std::move(ei));
         }
@@ -540,7 +590,7 @@ std::string gifvAnimatedUrl(const std::string &video_url)
             return video_url.substr(0, video_url.size() - 4) + ".gif";
     }
     // Klipy names each format of a GIF with its own random file name, so its
-    // GIF can't be derived from the MP4; Klipy GIFs show as a still.
+    // GIF can't be derived from the MP4; the MP4 is played as a GIF instead.
     return {};
 }
 
@@ -622,6 +672,7 @@ void Message::applyUpdate(const json::Value &v)
             embed_count = fresh.embed_count;
             embed_summary = fresh.embed_summary;
             embed_images = fresh.embed_images;
+            embeds = fresh.embeds;
         }
         if (v.has("attachments"))
             attachments = fresh.attachments;

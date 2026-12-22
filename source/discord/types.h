@@ -164,6 +164,7 @@ struct Guild {
     Snowflake owner_id = 0;
     std::string name;
     std::string icon;  // CDN hash
+    std::string banner;  // CDN hash, empty if none
     int premium_tier = 0;  // server boost level, 0-3
     std::vector<Role> roles;
     std::vector<Channel> channels;  // sorted for display by sortChannels
@@ -231,6 +232,30 @@ struct EmbedImage {
     std::string video_url;    // gifv: the MP4 (for the log)
 };
 
+// A link preview or bot embed, shown as a card: everything but the plain
+// image/GIF links, which stay in EmbedImage.
+struct EmbedMedia {
+    std::string url;  // proxied when Discord gives a proxy URL
+    int width = 0, height = 0;
+};
+struct EmbedField {
+    std::string name, value;
+    bool inline_ = false;
+};
+struct Embed {
+    std::string type;  // "rich", "link", "article", "video"...
+    std::string url;   // the title's link
+    std::string title, description;
+    std::string provider, provider_url;
+    std::string author, author_url;
+    std::string footer;
+    uint32_t color = 0;
+    bool has_color = false;
+    EmbedMedia thumbnail, image;
+    std::string video;  // a playable video (proxied MP4), if any
+    std::vector<EmbedField> fields;
+};
+
 // The GIF file behind a Tenor/Giphy embed's MP4 URL, or empty.
 std::string gifvAnimatedUrl(const std::string &video_url);
 
@@ -259,6 +284,7 @@ struct Message {
     int embed_count = 0;
     std::string embed_summary;  // title/description of the first embed
     std::vector<EmbedImage> embed_images;
+    std::vector<Embed> embeds;  // link previews and bot embeds, as cards
     // Replied-to message, if any.
     bool has_reply = false;
     std::string reply_author;
