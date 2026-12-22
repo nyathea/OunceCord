@@ -193,6 +193,8 @@ public:
     // Marks a channel read up to message_id (its latest): tells Discord, at
     // most once a second per channel.
     void ack(Snowflake channel_id, Snowflake message_id);
+    // The channel was opened: one marked unread elsewhere can be read again.
+    void allowAck(Snowflake channel_id) { m_keptUnread.erase(channel_id); }
     // Bumped when anything unread changes.
     uint32_t readVersion() const { return m_readVersion; }
 
@@ -265,6 +267,8 @@ private:
     uint32_t m_readVersion = 0;
     // Mutes: servers (DMs under 0), and channels or categories by id.
     std::set<Snowflake> m_mutedGuilds, m_mutedChannels;
+    std::set<Snowflake> m_noEveryone, m_noRoles;  // servers whose @everyone / role pings are off
+    std::set<Snowflake> m_keptUnread;  // marked unread on another device: not acked until opened again
     void readGuildSettings(const json::Value &entry);
     bool mentionsMe(const json::Value &d);
     std::vector<GuildFolder> m_folderSettings;  // from the user's settings

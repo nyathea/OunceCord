@@ -106,7 +106,8 @@ ICONS = {
     "message": ("message-circle", "fill"),
     "settings/appearance": "palette",
     "settings/time": "clock",
-    "settings/input": "gamepad-2",
+    "settings/input": "gamepad-2",  # playing a game, in the DM list
+    "settings/mouse": "mouse",
     "settings/experimental": "flask-conical",
     "settings/about": "info",
     "settings/logout": "log-out",

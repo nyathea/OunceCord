@@ -45,17 +45,11 @@ std::string Settings::toJson() const
     v.set("mouse_hand", json::Value::string(mouse_hand == MouseHand::Left     ? "left"
                                             : mouse_hand == MouseHand::Either ? "either"
                                                                               : "right"));
-    v.set("touch", json::Value::boolean(touch));
-    v.set("qr_login", json::Value::boolean(qr_login));
-    v.set("videos", json::Value::boolean(videos));
-    v.set("video_cache_mb", json::Value::number((int64_t)video_cache_mb));
-    v.set("boost", json::Value::number((int64_t)boost));
+    v.set("boost", json::Value::boolean(boost));
     v.set("speech_model", json::Value::string(speech_model));
     v.set("dict_silence_ms", json::Value::number((int64_t)dict_silence_ms));
     v.set("dict_casual", json::Value::boolean(dict_casual));
-    v.set("dict_fillers", json::Value::boolean(dict_fillers));
-    v.set("dict_context", json::Value::boolean(dict_context));
-    v.set("dict_gpu", json::Value::boolean(dict_gpu));
+    v.set("dict_gpu_crashed", json::Value::string(dict_gpu_crashed));
     v.set("log_window", json::Value::number((int64_t)log_window));
     {
         // As strings: folder ids can be past what a JSON number keeps exactly.
@@ -103,28 +97,17 @@ Settings Settings::fromJson(const std::string &text)
         s.mouse_hand = MouseHand::Left;
     else if (hand == "either")
         s.mouse_hand = MouseHand::Either;
-    if (v["touch"].isBool())
-        s.touch = v["touch"].asBool();
-    if (v["qr_login"].isBool())
-        s.qr_login = v["qr_login"].asBool();
-    if (v["videos"].isBool())
-        s.videos = v["videos"].asBool();
-    if (v["video_cache_mb"].isNumber())
-        s.video_cache_mb = (int)std::clamp<int64_t>(v["video_cache_mb"].asInt(), 0, 8192);
-    if (v["boost"].isNumber())
-        s.boost = (int)std::clamp<int64_t>(v["boost"].asInt(), 0, 2);
+    if (v["boost"].isBool())
+        s.boost = v["boost"].asBool();
+    else if (v["boost"].isNumber())
+        s.boost = v["boost"].asInt() != 0;  // it used to have levels, 0 being off
     if (!v["speech_model"].str().empty())
         s.speech_model = v["speech_model"].str();
     if (v["dict_silence_ms"].isNumber())
         s.dict_silence_ms = (int)std::clamp<int64_t>(v["dict_silence_ms"].asInt(), 500, 5000);
     if (v["dict_casual"].isBool())
         s.dict_casual = v["dict_casual"].asBool();
-    if (v["dict_fillers"].isBool())
-        s.dict_fillers = v["dict_fillers"].asBool();
-    if (v["dict_context"].isBool())
-        s.dict_context = v["dict_context"].asBool();
-    if (v["dict_gpu"].isBool())
-        s.dict_gpu = v["dict_gpu"].asBool();
+    s.dict_gpu_crashed = v["dict_gpu_crashed"].str();
     if (v["log_window"].isNumber())
         s.log_window = (int)std::clamp<int64_t>(v["log_window"].asInt(), 0, 2);
     for (const auto &f : v["open_folders"].items())

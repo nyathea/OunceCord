@@ -96,6 +96,10 @@ void Client::start(const std::string &token)
     m_subscribed.clear();
     m_fetchingChannels.clear();
     m_lastSent.clear();
+    m_readStates.clear();
+    m_lastAck.clear();
+    m_ackPending.clear();
+    m_keptUnread.clear();
     m_status = GatewayStatus::Connecting;
     m_rest.start(token);
     m_gateway.start(token);
@@ -359,6 +363,8 @@ void Client::handleReady(const json::Value &d)
     m_readStates.clear();
     m_mutedGuilds.clear();
     m_mutedChannels.clear();
+    m_noEveryone.clear();
+    m_noRoles.clear();
     {
         const auto &rs = d["read_state"];
         const auto &entries = rs.isArray() ? rs : rs["entries"];
@@ -695,6 +701,14 @@ void Client::readGuildSettings(const json::Value &e)
         m_mutedGuilds.insert(gid);
     else
         m_mutedGuilds.erase(gid);
+    auto flag = [gid](std::set<Snowflake> &set, bool on) {
+        if (on)
+            set.insert(gid);
+        else
+            set.erase(gid);
+    };
+    flag(m_noEveryone, e["suppress_everyone"].asBool());
+    flag(m_noRoles, e["suppress_roles"].asBool());
     for (const auto &o : e["channel_overrides"].items()) {
         const Snowflake cid = o["channel_id"].asId();
         if (muteOn(o))
@@ -759,6 +773,8 @@ int Client::dmMentions()
 
 void Client::ack(Snowflake channel_id, Snowflake message_id)
 {
+    if (m_keptUnread.count(channel_id))
+        return;
     ReadState &r = m_readStates[channel_id];
     if (message_id <= r.last_read && !r.mentions && !m_ackPending.count(channel_id))
         return;
@@ -781,12 +797,13 @@ void Client::ack(Snowflake channel_id, Snowflake message_id)
 
 bool Client::mentionsMe(const json::Value &d)
 {
-    if (d["mention_everyone"].asBool())
+    const Snowflake gid = d["guild_id"].asId();
+    if (d["mention_everyone"].asBool() && !m_noEveryone.count(gid))
         return true;
     for (const auto &u : d["mentions"].items())
         if (u["id"].asId() == m_me.id)
             return true;
-    if (Guild *g = findGuild(d["guild_id"].asId()))
+    if (Guild *g = m_noRoles.count(gid) ? nullptr : findGuild(gid))
         for (const auto &r : d["mention_roles"].items())
             if (std::find(g->my_roles.begin(), g->my_roles.end(), r.asId()) != g->my_roles.end())
                 return true;
@@ -805,6 +822,7 @@ void Client::handleMessageCreate(const json::Value &d)
         ReadState &r = m_readStates[m.channel_id];
         r.last_read = std::max(r.last_read, m.id);
         r.mentions = 0;
+        m_keptUnread.erase(m.channel_id);
     } else if (d["guild_id"].isNull() || mentionsMe(d)) {
         Channel *c = findChannel(m.channel_id);
         if (!c || !muted(*c) || mentionsMe(d))
@@ -990,8 +1008,17 @@ void Client::onDispatch(const std::string &type, const json::Value &d)
         m_structureVersion++;
     } else if (type == "MESSAGE_ACK") {
         // Read on another device (or our own ack echoed back).
-        ReadState &r = m_readStates[d["channel_id"].asId()];
-        r.last_read = std::max(r.last_read, d["message_id"].asId());
+        const Snowflake cid = d["channel_id"].asId();
+        ReadState &r = m_readStates[cid];
+        if (d["manual"].asBool()) {
+            // "Mark unread": back to an earlier message.
+            r.last_read = d["message_id"].asId();
+            m_ackPending.erase(cid);
+            m_keptUnread.insert(cid);
+        } else {
+            r.last_read = std::max(r.last_read, d["message_id"].asId());
+            m_keptUnread.erase(cid);
+        }
         r.mentions = d["mention_count"].isNumber() ? (int)d["mention_count"].asInt() : 0;
         m_readVersion++;
     } else if (type == "CHANNEL_UNREAD_UPDATE") {

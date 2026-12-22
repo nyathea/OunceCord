@@ -197,6 +197,9 @@ std::string initials(const std::string &name)
 }
 
 }  // namespace
+static std::string buildId() { return SystemInfo::get().app + " " + SystemInfo::get().build_date; }
+
+bool App::dictationGpu() const { return m_settings.dict_gpu_crashed != buildId(); }
 
 bool App::init()
 {
@@ -206,14 +209,14 @@ bool App::init()
     if (!m_r.init())
         return false;
     m_images.init();
-    m_videoCache.setLimit((uint64_t)m_settings.video_cache_mb << 20);
     m_videoCache.init();
-    m_booster.start((perf::Level)m_settings.boost);
-    if (speech::gpuCrashedLastTime() && m_settings.dict_gpu) {
-        // The app died while dictation first used the GPU: stay on the CPU.
-        m_settings.dict_gpu = false;
+    m_booster.start(m_settings.boost);
+    if (speech::gpuCrashedLastTime()) {
+        // The app died while dictation first used the GPU: this build stays
+        // on the CPU.
+        m_settings.dict_gpu_crashed = buildId();
         m_settings.save();
-        toast("Dictation crashed on the GPU last time, so it uses the CPU now (Settings > Dictation).", false);
+        toast("Dictation crashed on the GPU last time, so it uses the CPU for now.", false);
     }
     m_saver.start();
     discord::emoji::load(assets::get("emoji/table"));
@@ -411,7 +414,6 @@ void App::startClient()
     m_loginError.clear();
     m_screen = Screen::Main;
     // Look through the album now, so the picker opens with it ready.
-    m_album.setVideos(m_settings.videos);
     m_album.refreshAsync();
     m_pane = Pane::Guilds;
     m_guildIndex = 0;
@@ -490,12 +492,12 @@ namespace {
 // once the client identity (identity.json) carries current build numbers.
 
 constexpr float kLoginFormW = 480;  // left column; the QR panel takes the right
-constexpr float kLoginCardWQr = 920, kLoginCardWPlain = kLoginFormW + 96, kLoginCardH = 480;
+constexpr float kLoginCardW = 920, kLoginCardH = 480;
 constexpr float kLoginRowH = 52, kLoginRowGap = 12;
 
-Rect loginCard(bool qr)
+Rect loginCard()
 {
-    float w = qr ? kLoginCardWQr : kLoginCardWPlain;
+    const float w = kLoginCardW;
     return {Renderer::width() / 2 - w / 2, Renderer::height() / 2 - kLoginCardH / 2, w, kLoginCardH};
 }
 
@@ -540,7 +542,7 @@ std::vector<App::LoginItem> App::loginItems() const
                 it.enabled = !busy;
     }
 
-    Rect card = loginCard(m_settings.qr_login);
+    Rect card = loginCard();
     float y = card.y + 124;
     for (auto &it : items) {
         float h = it.field ? kLoginRowH + 20 : kLoginRowH - 6;
@@ -559,7 +561,7 @@ void App::handleLoginInput(u64 down)
         int dir = (down & HidNpadButton_AnyUp) ? -1 : 1;
         m_loginFocus = std::clamp(m_loginFocus + dir, 0, n - 1);
     }
-    if (m_settings.qr_login && (down & HidNpadButton_Y))
+    if ((down & HidNpadButton_Y))
         m_remote.refresh();
     if (down & HidNpadButton_A)
         loginActivate(items[m_loginFocus].action);
@@ -1131,7 +1133,7 @@ speech::TextStyle App::dictationStyle() const
 {
     speech::TextStyle st;
     st.casual = m_settings.dict_casual;
-    st.drop_fillers = m_settings.dict_fillers;
+    st.drop_fillers = true;
     return st;
 }
 
@@ -1156,8 +1158,6 @@ std::string App::dictationEmoji(Snowflake channel, const std::string &name)
 
 std::string App::dictationPrompt(Snowflake channel)
 {
-    if (!m_settings.dict_context)
-        return {};
     Channel *ch = m_client.findChannel(channel);
     if (!ch)
         return {};
@@ -1259,12 +1259,10 @@ void App::startDictation(bool confirmed)
         m_dictAsk = true;
         return;
     }
-    if (m_speechTest.busy())
-        m_speechTest.cancel();
     speech::DictationOptions opt;
     opt.model_id = model->id;
     opt.silence_ms = m_settings.dict_silence_ms;
-    opt.gpu = m_settings.dict_gpu;
+    opt.gpu = dictationGpu();
     opt.language = m_settings.dict_language;
     opt.prompt = dictationPrompt(m_openChannel);
     opt.external_audio = m_client.inVoice();
@@ -1871,27 +1869,49 @@ std::vector<App::NavSpot> App::messageSpots(size_t li) const
     add({}, tx + 100, 0);
     if (L.id && L.can_reply)
         add({PartKind::More}, Renderer::width() - 34, 0);
-    // Then links (a row per line of text they're on), pictures (one per
-    // row), the thread box and the reaction rows.
+    // Then links and pictures, top to bottom (an embed card's come after
+    // the pictures above it), the thread box and the reaction rows.
     int row = 1;
     {
-        std::vector<float> line_ys;
-        std::vector<std::pair<float, float>> at(L.links.size(), {-1.0f, 0.0f});  // y, x
+        struct At {
+            Part part;
+            float x, y;
+        };
+        std::vector<At> at;
+        std::vector<bool> seen(L.links.size());
         for (const auto &run : L.runs)
-            if (run.link >= 0 && (size_t)run.link < at.size() && at[run.link].first < 0)
-                at[run.link] = {run.y, tx + run.x + std::min(run.w, 200.0f) / 2};
-        for (const auto &a : at)
-            if (a.first >= 0 && std::find(line_ys.begin(), line_ys.end(), a.first) == line_ys.end())
-                line_ys.push_back(a.first);
-        std::sort(line_ys.begin(), line_ys.end());
-        for (size_t i = 0; i < at.size(); i++)
-            if (at[i].first >= 0)
-                add({PartKind::Link, i}, at[i].second,
-                    row + (int)(std::find(line_ys.begin(), line_ys.end(), at[i].first) - line_ys.begin()));
-        row += (int)line_ys.size();
+            if (run.link >= 0 && (size_t)run.link < seen.size() && !seen[run.link]) {
+                seen[run.link] = true;
+                at.push_back({{PartKind::Link, (size_t)run.link}, tx + run.x + std::min(run.w, 200.0f) / 2, run.y});
+            }
+        const size_t links = at.size();
+        float below = L.text_h + 1;  // where the next picture outside a card is
+        for (size_t i = 0; i < L.images.size(); i++) {
+            const ImageBlock &img = L.images[i];
+            float iy = below;
+            if (img.in_card) {
+                // A thumbnail shares the row of the first link beside it.
+                iy = img.y;
+                float beside = -1;
+                for (size_t k = 0; k < links; k++)
+                    if (at[k].y >= img.y - 2 && at[k].y < img.y + img.h && (beside < 0 || at[k].y < beside))
+                        beside = at[k].y;
+                if (beside >= 0)
+                    iy = beside;
+            } else {
+                below += img.h + 6;
+            }
+            at.push_back({{PartKind::Image, i}, tx + (img.in_card ? img.x : 0) + img.w / 2, iy});
+        }
+        std::stable_sort(at.begin(), at.end(), [](const At &p, const At &q) { return p.y < q.y; });
+        for (size_t i = 0; i < at.size(); i++) {
+            if (i && at[i].y != at[i - 1].y)
+                row++;
+            add(at[i].part, at[i].x, row);
+        }
+        if (!at.empty())
+            row++;
     }
-    for (size_t i = 0; i < L.images.size(); i++)
-        add({PartKind::Image, i}, tx + L.images[i].w / 2, row++);
     if (L.thread_id)
         add({PartKind::Thread}, tx + 150, row++);
     if (L.id && !L.chips.empty()) {
@@ -2957,8 +2977,7 @@ void App::drawComposeMenu()
         case ComposeAction::Emoji: label = "Add emoji"; break;
         case ComposeAction::Attach:
             label = d && !d->images.empty() ? "Add another attachment"
-                    : m_settings.videos     ? "Attach a picture or video"
-                                            : "Attach a picture";
+                                            : "Attach a picture or video";
             break;
         case ComposeAction::Remove:
             label = d && d->images.size() > 1 ? "Remove all attachments"
@@ -2989,7 +3008,6 @@ Rect App::pickerTabRect(int tab) const
 
 void App::setPickerTab(int tab)
 {
-    m_album.setVideos(m_settings.videos);
     if (tab == m_pickerTab)
         return;
     m_pickerTab = tab;
@@ -3003,7 +3021,6 @@ void App::setPickerTab(int tab)
 
 void App::openPicker()
 {
-    m_album.setVideos(m_settings.videos);
     if (m_pickerTab)
         m_album.refreshSaved();
     else
@@ -3558,6 +3575,7 @@ void App::openChannel(Snowflake id, Snowflake message)
     m_openForum = parent && parent->isForum() ? parent->id : 0;
     m_threadReturn = 0;
     m_openChannel = id;
+    m_client.allowAck(id);
     m_msgScroll = 0;
     m_msgScroller.stop();
     m_selActive = false;
@@ -4048,6 +4066,38 @@ int App::guildBarSel(const std::vector<BarItem> &items)
     return folder_of >= 0 ? folder_of : 0;
 }
 
+void App::updateClient()
+{
+    const Snowflake selected = currentGuildId();
+    const uint32_t structure = m_client.structureVersion(), read = m_client.readVersion();
+    m_client.update();
+    if (selected && currentGuildId() != selected) {
+        // The servers moved (joined, left, reordered): follow ours.
+        const auto &guilds = m_client.guilds();
+        int index = 0;  // gone: Direct Messages
+        for (size_t i = 0; i < guilds.size(); i++)
+            if (guilds[i].id == selected)
+                index = (int)i + 1;
+        if (m_folderFocusFrom == m_guildIndex)
+            m_folderFocusFrom = index;
+        if (index && m_rowsGuild == m_guildIndex)
+            m_rowsGuild = index;  // the same list: keep its place
+        m_guildIndex = index;
+    }
+    if (structure == m_client.structureVersion() && read == m_client.readVersion())
+        return;
+    // A highlighted DM or folder that has left the bar.
+    if (m_dmFocus && !m_client.mentions(m_dmFocus))
+        m_dmFocus = 0;
+    if (m_folderFocus) {
+        bool there = false;
+        for (const auto &f : m_client.guildFolders())
+            there |= f.id == m_folderFocus;
+        if (!there)
+            m_folderFocus = 0;
+    }
+}
+
 void App::focusBarItem(const BarItem &it)
 {
     m_dmFocus = 0;
@@ -4309,7 +4359,7 @@ void App::tapAt(float x, float y)
         }
     }
     if (m_screen == Screen::Login) {
-        if (m_settings.qr_login && qrPanelRect().contains(x, y)) {
+        if (qrPanelRect().contains(x, y)) {
             m_remote.refresh();
             return;
         }
@@ -4350,6 +4400,7 @@ void App::tapAt(float x, float y)
         if (index >= 0) {
             m_guildIndex = index;
             m_folderFocus = 0;
+            m_dmFocus = 0;
             m_pane = Pane::Channels;
             m_channelsEntered = false;
             rebuildRows();
@@ -4457,6 +4508,15 @@ void App::pointerUp(float start_x, bool dragged)
                             : 0);
 }
 
+void App::dropPointer()
+{
+    if (m_dragTarget.scroller)
+        m_dragTarget.scroller->release(0);
+    m_dragTarget = {nullptr, nullptr, 1};
+    m_pinching = false;
+    m_videoScrub = -1;
+}
+
 void App::wheelScroll(float x, float y, float amount)
 {
     // amount > 0 scrolls up (towards older messages / the top of a list).
@@ -4467,17 +4527,24 @@ void App::wheelScroll(float x, float y, float amount)
 
 void App::handleTouch()
 {
-    if (!m_settings.touch) {
-        m_touching = false;
-        return;
-    }
     HidTouchScreenState state{};
     bool down = hidGetTouchScreenStates(&state, 1) && state.count > 0;
-    if (m_videoOpen || m_viewerOpen) {
+    if (const bool media = m_videoOpen || m_viewerOpen; media != m_touchMedia) {
+        m_touchMedia = media;
+        if (m_touching) {
+            m_touching = false;
+            m_touchSwallow = true;
+            dropPointer();
+        }
+    }
+    if (m_touchSwallow) {
+        m_touchSwallow = down;
+        return;
+    }
+    if (m_touchMedia) {
         mediaTouch(state, down);
         return;
     }
-    m_pinching = false;
     if (down) {
         float x = state.touches[0].x / Renderer::uiScale(), y = state.touches[0].y / Renderer::uiScale();
         m_mouseMode = false;  // touching the screen hands control back
@@ -4598,6 +4665,13 @@ u64 App::handlePointer()
         logf("app: scrolling with the mouse Joy-Con's stick position");
     }
     const bool media = m_videoOpen || m_viewerOpen;
+    if (media != m_mouseMedia) {
+        m_mouseMedia = media;
+        if (m_mouseDown) {
+            m_mouseDown = false;
+            dropPointer();
+        }
+    }
     if (media) {
         // Over a photo the stick zooms at the cursor; nothing under the
         // viewer scrolls.
@@ -4630,9 +4704,10 @@ u64 App::handlePointer()
         m_mouseStartX = m_mouseX;
         m_mouseStartY = m_mouseLastY = m_mouseY;
         m_mouseLastX = m_mouseX;
-        if (media)
+        if (media) {
             m_dragStoppedGlide = false;
-        else
+            startVideoScrub(m_mouseX, m_mouseY);
+        } else
             pointerDown(m_mouseX, m_mouseY);
     }
     if (m_mouseDown && (held & HidMouseButton_Left)) {
@@ -4643,7 +4718,9 @@ u64 App::handlePointer()
         }
         if (media) {
             // Dragging moves a zoomed photo around.
-            if (m_mouseDragged && m_viewerOpen)
+            if (m_videoScrub >= 0)
+                moveVideoScrub(m_mouseX);
+            else if (m_mouseDragged && m_viewerOpen)
                 viewerPan(m_mouseX - m_mouseLastX, m_mouseY - m_mouseLastY);
         } else {
             if (m_mouseDragged)
@@ -4657,7 +4734,9 @@ u64 App::handlePointer()
         m_mouseDown = false;
         if (!media)
             pointerUp(m_mouseStartX, m_mouseDragged);
-        if (!m_mouseDragged && !m_dragStoppedGlide)
+        if (m_videoScrub >= 0)
+            endVideoScrub();
+        else if (!m_mouseDragged && !m_dragStoppedGlide)
             tapAt(m_mouseX, m_mouseY);
     }
     if (pressed & HidMouseButton_Right)
@@ -5028,6 +5107,7 @@ void App::handleInput()
     u64 held = padGetButtons(&m_pad);
 
     u64 ignore = handlePointer();
+    m_padIgnore = ignore;
     down &= ~ignore;
     held &= ~ignore;
     // D-pad navigation hands control back to the focus-based UI.
@@ -5286,7 +5366,7 @@ bool App::frame()
         m_frameDt = m_frameTime ? std::clamp((now - m_frameTime) / 1000.0f, 0.0f, 0.1f) : 1 / 60.0f;
         m_frameTime = now;
     }
-    m_client.update();
+    updateClient();
     if (uint32_t n = m_client.connectionCount(); n != m_seenConnections) {
         bool first = m_seenConnections == 0;
         m_seenConnections = n;
@@ -5303,7 +5383,7 @@ bool App::frame()
         while (m_saver.takeResult(msg, ok))
             toast(msg, ok);
     }
-    if (m_settings.qr_login && m_screen == Screen::Login) {
+    if (m_screen == Screen::Login) {
         if (!m_remoteStarted) {
             m_remote.start();
             m_remoteStarted = true;
@@ -5337,7 +5417,7 @@ void App::drawLogin()
 {
     const float W = Renderer::width(), H = Renderer::height();
     m_r.fillRect({0, 0, W, H}, col::bg_guilds);
-    Rect card = loginCard(m_settings.qr_login);
+    Rect card = loginCard();
     m_r.fillRoundRect(card, 10, col::bg_card);
 
     const float formCx = card.x + 48 + kLoginFormW / 2;
@@ -5348,8 +5428,7 @@ void App::drawLogin()
     const char *sub = m_loginStep == LoginStep::Mfa ? "Confirm it's you to finish logging in."
                                                     : "Log in to Discord with OunceCord.";
     m_r.drawText(formCx - m_r.measureText(sub, kTextSize) / 2, y, sub, kTextSize, col::muted);
-    if (m_settings.qr_login)
-        drawQrPanel(qrPanelRect());
+    drawQrPanel(qrPanelRect());
 
     auto items = loginItems();
     m_loginFocus = std::clamp(m_loginFocus, 0, (int)items.size() - 1);
@@ -5402,14 +5481,14 @@ void App::drawLogin()
     std::string hint = m_mouseMode ? "Click to select    (+) Exit"
                        : m_loginStep == LoginStep::Mfa ? "(A) Select    (B) Back    (+) Exit"
                                                        : "(A) Select    (+) Exit";
-    if (m_settings.qr_login && stale && !m_mouseMode)
+    if (stale && !m_mouseMode)
         hint = "(Y) New QR code    " + hint;
     m_r.drawText(W - 24 - m_r.measureText(hint, kSmallSize), H - 32, hint, kSmallSize, col::muted);
 }
 
 Rect App::qrPanelRect() const
 {
-    Rect card = loginCard(m_settings.qr_login);
+    Rect card = loginCard();
     float x = card.x + 48 + kLoginFormW + 40;
     return {x, card.y + 30, card.x + card.w - 40 - x, 340};
 }
@@ -6287,20 +6366,6 @@ void App::drawStatusMenu()
 // --- Settings ----------------------------------------------------------------
 
 constexpr float kSettingsW = 640, kSettingsRowH = 52, kSettingsHeadH = 34;
-// Choices for the video cache, in MB (0: off).
-constexpr int kVideoCacheSizes[] = {0, 256, 512, 1024, 2048, 4096};
-constexpr int kVideoCacheSizeCount = (int)(sizeof(kVideoCacheSizes) / sizeof(kVideoCacheSizes[0]));
-
-static std::string sizeText(uint64_t bytes)
-{
-    if (bytes >= (1ull << 30)) {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%.1f GB", bytes / (double)(1ull << 30));
-        return buf;
-    }
-    return std::to_string((bytes + (1 << 19)) >> 20) + " MB";
-}
-
 Rect App::settingsCardRect() const
 {
     return {Renderer::width() / 2 - kSettingsW / 2, 36, kSettingsW, Renderer::height() - 72};
@@ -6331,7 +6396,7 @@ std::vector<App::SettingItem> App::settingItems() const
     case SettingPage::Main:
         row(SettingRow::PageAppearance, 60);
         row(SettingRow::PageTime, 60);
-        row(SettingRow::PageInput, 60);
+        row(SettingRow::PageMouse, 60);
         row(SettingRow::PageDictation, 60);
         row(SettingRow::PageExperimental, 60);
         row(SettingRow::PageAbout, 60);
@@ -6350,36 +6415,24 @@ std::vector<App::SettingItem> App::settingItems() const
         row(SettingRow::Clock, 60);
         row(SettingRow::Date, 60);
         break;
-    case SettingPage::Input:
+    case SettingPage::Mouse:
         row(SettingRow::Mouse, 60);
         row(SettingRow::MouseHand, 60);
-        row(SettingRow::Touch);
         break;
     case SettingPage::Experimental:
-        row(SettingRow::Boost, 84);
-        row(SettingRow::QrLogin, 72);
-        row(SettingRow::Videos, 72);
-        if (m_settings.videos) {
-            row(SettingRow::VideoCache, 60);
-            row(SettingRow::VideoCacheClear, 60);
-        }
-        if (!SystemInfo::get().release)
-            row(SettingRow::LogWindow, 60);
+        row(SettingRow::Boost, 60);
         break;
     case SettingPage::Dictation:
         row(SettingRow::SpeechModel, 60);
         row(SettingRow::DictLanguage, 60);
-        row(SettingRow::DictGpu, 60);
         row(SettingRow::DictSilence, 60);
         row(SettingRow::DictCasual, 60);
-        row(SettingRow::DictFillers, 60);
-        row(SettingRow::DictContext, 72);
-        if (!SystemInfo::get().release)
-            row(SettingRow::SpeechTest, 72);
         break;
     case SettingPage::About:
         for (int i = 0; i < aboutRows(); i++)
             row(SettingRow::Info, 48, i);
+        if (!SystemInfo::get().release)
+            row(SettingRow::LogWindow, 60);
         break;
     }
     return out;
@@ -6414,7 +6467,7 @@ void App::settingsBack()
     // Back to the main list, on the page we came from.
     SettingRow from = m_settingsPage == SettingPage::Appearance   ? SettingRow::PageAppearance
                       : m_settingsPage == SettingPage::Time         ? SettingRow::PageTime
-                      : m_settingsPage == SettingPage::Input        ? SettingRow::PageInput
+                      : m_settingsPage == SettingPage::Mouse        ? SettingRow::PageMouse
                       : m_settingsPage == SettingPage::Dictation    ? SettingRow::PageDictation
                       : m_settingsPage == SettingPage::Experimental ? SettingRow::PageExperimental
                                                                     : SettingRow::PageAbout;
@@ -6430,17 +6483,6 @@ void App::applySettings()
 {
     col::applyTheme(m_settings.theme);
     m_layoutVersion = ~0u;  // message colours are baked into the layout
-    if (!m_settings.qr_login && m_remoteStarted) {
-        m_remote.stop();
-        m_remoteStarted = false;
-    }
-    if (!m_settings.videos) {
-        // Turned off: stop playback and drop attached clips.
-        closeVideo();
-        for (auto &[id, d] : m_drafts)
-            std::erase_if(d.images, [](const Album::Item &a) { return a.video; });
-    }
-    m_videoCache.setLimit((uint64_t)m_settings.video_cache_mb << 20);
     if (!m_settings.save())
         toast("Couldn't save settings to the SD card.", false);
 }
@@ -6449,9 +6491,9 @@ void App::changeSetting(SettingRow row, int dir)
 {
     // Left/right (dir) only steps through choices (theme, date format);
     // switches and pages take A or a tap.
-    bool picker = row == SettingRow::Theme || row == SettingRow::Date || row == SettingRow::VideoCache ||
+    bool picker = row == SettingRow::Theme || row == SettingRow::Date ||
                   row == SettingRow::SpeechModel || row == SettingRow::DictSilence ||
-                  row == SettingRow::DictLanguage || row == SettingRow::Boost || row == SettingRow::LogWindow ||
+                  row == SettingRow::DictLanguage || row == SettingRow::LogWindow ||
                   row == SettingRow::UiScale || row == SettingRow::TextScale || row == SettingRow::AvatarScale;
     if (dir && !picker)
         return;
@@ -6465,7 +6507,7 @@ void App::changeSetting(SettingRow row, int dir)
     switch (row) {
     case SettingRow::PageAppearance: openSettingsPage(SettingPage::Appearance); return;
     case SettingRow::PageTime: openSettingsPage(SettingPage::Time); return;
-    case SettingRow::PageInput: openSettingsPage(SettingPage::Input); return;
+    case SettingRow::PageMouse: openSettingsPage(SettingPage::Mouse); return;
     case SettingRow::PageDictation: openSettingsPage(SettingPage::Dictation); return;
     case SettingRow::DictSilence: {
         static const int choices[] = {1000, 1500, 2000, 3000};
@@ -6477,13 +6519,6 @@ void App::changeSetting(SettingRow row, int dir)
         break;
     }
     case SettingRow::DictCasual: m_settings.dict_casual = !m_settings.dict_casual; break;
-    case SettingRow::DictFillers: m_settings.dict_fillers = !m_settings.dict_fillers; break;
-    case SettingRow::DictContext: m_settings.dict_context = !m_settings.dict_context; break;
-    case SettingRow::DictGpu:
-        if (dictating() || m_speechTest.busy())
-            return;
-        m_settings.dict_gpu = !m_settings.dict_gpu;
-        break;
     case SettingRow::DictLanguage: {
         int count = 0, i = 0;
         const speech::Language *all = speech::languages(count);
@@ -6516,20 +6551,7 @@ void App::changeSetting(SettingRow row, int dir)
         m_settings.mouse_hand = (MouseHand)((h % 3 + 3) % 3);
         break;
     }
-    case SettingRow::Touch: m_settings.touch = !m_settings.touch; break;
-    case SettingRow::QrLogin: m_settings.qr_login = !m_settings.qr_login; break;
-    case SettingRow::Videos: m_settings.videos = !m_settings.videos; break;
-    case SettingRow::VideoCache: {
-        int i = 0;
-        while (i < kVideoCacheSizeCount - 1 && kVideoCacheSizes[i] < m_settings.video_cache_mb)
-            i++;
-        i = ((i + (dir ? dir : 1)) % kVideoCacheSizeCount + kVideoCacheSizeCount) % kVideoCacheSizeCount;
-        m_settings.video_cache_mb = kVideoCacheSizes[i];
-        break;
-    }
     case SettingRow::SpeechModel: {
-        if (m_speechTest.busy())
-            return;
         int count = 0, i = 0;
         const speech::ModelInfo *all = speech::models(count);
         while (i < count - 1 && m_settings.speech_model != all[i].id)
@@ -6538,27 +6560,11 @@ void App::changeSetting(SettingRow row, int dir)
         m_settings.speech_model = all[i].id;
         break;
     }
-    case SettingRow::SpeechTest:
-        if (m_speechTest.busy()) {
-            m_speechTest.cancel();
-        } else if (m_client.inVoice()) {
-            toast("Leave the voice call to run the dictation test.", false);
-        } else {
-            const speech::ModelInfo *m = speech::findModel(m_settings.speech_model);
-            m_speechTest.start(m ? m->id : speech::kDefaultModel, m_settings.dict_gpu);
-        }
-        return;
     case SettingRow::LogWindow: m_settings.log_window = ((m_settings.log_window + (dir ? dir : 1)) % 3 + 3) % 3; break;
     case SettingRow::Boost:
-        m_settings.boost = ((m_settings.boost + (dir ? dir : 1)) % 3 + 3) % 3;
-        m_booster.setLevel((perf::Level)m_settings.boost);
+        m_settings.boost = !m_settings.boost;
+        m_booster.setEnabled(m_settings.boost);
         break;
-    case SettingRow::VideoCacheClear: {
-        uint64_t freed = m_videoCache.clear();
-        toast(freed ? "Cleared " + sizeText(freed) + " of saved videos." : std::string("No saved videos to clear."),
-              true);
-        return;
-    }
     case SettingRow::LogOut:
         if (m_frameTime < m_logoutArmedUntil) {
             // Ends the session on Discord's side too, so the token is useless.
@@ -6635,7 +6641,7 @@ void App::drawSettings()
     case SettingPage::Main: break;
     case SettingPage::Appearance: title = "Appearance"; break;
     case SettingPage::Time: title = "Date & time"; break;
-    case SettingPage::Input: title = "Input"; break;
+    case SettingPage::Mouse: title = "Mouse controls"; break;
     case SettingPage::Dictation: title = "Dictation"; break;
     case SettingPage::Experimental: title = "Experimental"; break;
     case SettingPage::About: title = "About"; break;
@@ -6724,8 +6730,7 @@ void App::drawSettings()
 
         const char *label = "", *icon = nullptr;
         std::string desc, value;
-        enum { Toggle, Picker, Page, Action } kind = Toggle;
-        const char *action = "Clear";  // Action: the button's text
+        enum { Toggle, Picker, Page } kind = Toggle;
         bool on = false;
         switch (it.row) {
         case SettingRow::PageAppearance:
@@ -6736,9 +6741,9 @@ void App::drawSettings()
             label = "Date & time", icon = "settings/time", kind = Page;
             desc = "How times and dates are shown";
             break;
-        case SettingRow::PageInput:
-            label = "Input", icon = "settings/input", kind = Page;
-            desc = "Joy-Con mouse and the touch screen";
+        case SettingRow::PageMouse:
+            label = "Mouse controls", icon = "settings/mouse", kind = Page;
+            desc = "Using a Joy-Con 2 as a mouse";
             break;
         case SettingRow::PageDictation:
             label = "Dictation", icon = "mic", kind = Page;
@@ -6760,28 +6765,11 @@ void App::drawSettings()
                                                  : "Spoken commands (\"new line\"...) work in English.";
             break;
         }
-        case SettingRow::DictGpu:
-            label = "Use the GPU";
-            desc = m_settings.dict_gpu ? "Faster, and frees the CPU. Turns itself off if it crashes."
-                                       : "On the CPU: slower, but tried and tested.";
-            on = m_settings.dict_gpu;
-            break;
         case SettingRow::DictCasual:
             label = "Casual style";
             desc = m_settings.dict_casual ? "\"see you soon\": no capitals at the start, no full stop."
                                           : "\"See you soon.\": capitals and full stops.";
             on = m_settings.dict_casual;
-            break;
-        case SettingRow::DictFillers:
-            label = "Leave out filler words";
-            desc = "Drops um, uh and erm.";
-            on = m_settings.dict_fillers;
-            break;
-        case SettingRow::DictContext:
-            label = "Learn from the chat";
-            desc = "Gives the speech model this channel's names, emotes and latest messages, so it spells them "
-                   "right. It all stays on the console.";
-            on = m_settings.dict_context;
             break;
         case SettingRow::PageExperimental:
             label = "Experimental", icon = "settings/experimental", kind = Page;
@@ -6834,24 +6822,6 @@ void App::drawSettings()
             desc = m_settings.mouse_hand == MouseHand::Either ? "Either Joy-Con 2 moves the cursor."
                                                               : "Only this Joy-Con 2 moves the cursor.";
             break;
-        case SettingRow::Touch: label = "Touch screen"; on = m_settings.touch; break;
-        case SettingRow::QrLogin:
-            label = "QR code login";
-            desc = "Log in by scanning a code with the Discord app. Discord often asks for a captcha here, which "
-                   "OunceCord can't show.";
-            on = m_settings.qr_login;
-            break;
-        case SettingRow::Videos:
-            label = "Videos";
-            desc = "Play videos in chat and send clips from the album. Not well tested yet; it may crash.";
-            on = m_settings.videos;
-            break;
-        case SettingRow::VideoCache:
-            label = "Saved videos", kind = Picker;
-            value = m_settings.video_cache_mb ? sizeText((uint64_t)m_settings.video_cache_mb << 20) : "Off";
-            desc = m_settings.video_cache_mb ? "Videos you play are kept on the SD card; the oldest go first."
-                                             : "Videos are downloaded every time they're played.";
-            break;
         case SettingRow::SpeechModel: {
             label = "Dictation model", kind = Picker;
             const speech::ModelInfo *m = speech::findModel(m_settings.speech_model);
@@ -6862,42 +6832,16 @@ void App::drawSettings()
                    (speech::modelPresent(*m) ? ", downloaded." : ", downloaded on first use.");
             break;
         }
-        case SettingRow::SpeechTest:
-            label = "Dictation test", kind = Action;
-            action = m_speechTest.busy() ? "Stop" : "Test";
-            desc = m_speechTest.status();
-            break;
         case SettingRow::LogWindow:
             label = "Log window", kind = Picker;
             value = m_settings.log_window == 0 ? "Off" : m_settings.log_window == 1 ? "Left" : "Right";
             desc = "The latest log lines in a top corner. Develop builds only.";
             break;
-        case SettingRow::Boost: {
-            label = "Speed boost", kind = Picker;
-            value = perf::levelName((perf::Level)m_settings.boost);
-            perf::BoostStatus st = m_booster.status();
-            char clocks[96];
-            snprintf(clocks, sizeof(clocks), "CPU %u, GPU %u, memory %u MHz", st.current_mhz[0], st.current_mhz[1],
-                     st.current_mhz[2]);
-            if (!st.available)
-                desc = st.error.empty() ? "Faster clocks while dictating, sending files and playing videos."
-                                        : st.error + ": clocks stay as they are.";
-            else if (m_settings.boost == 0)
-                desc = std::string("Clocks stay as the system sets them. Now: ") + clocks + ".";
-            else
-                desc = std::string(st.boosted ? "Boosted now: " : "Faster clocks while dictating, sending files and "
-                                                                  "playing videos. Now: ") +
-                       clocks + (st.ovrclock_held ? " (some held by ovrclock)." : ".");
+        case SettingRow::Boost:
+            label = "Speed boost";
+            desc = "Faster clocks while dictating, sending files and playing videos.";
+            on = m_settings.boost;
             break;
-        }
-        case SettingRow::VideoCacheClear: {
-            label = "Clear saved videos", kind = Action;
-            size_t n = m_videoCache.count();
-            desc = n ? std::to_string(n) + (n == 1 ? " video, " : " videos, ") + sizeText(m_videoCache.totalBytes()) +
-                           " on the SD card."
-                     : "No videos saved.";
-            break;
-        }
         default: break;
         }
         float lx = r.x + 18;
@@ -6906,7 +6850,7 @@ void App::drawSettings()
             drawIcon(icon, {lx, cy - 12, 24, 24}, focus ? col::bright : col::text);
             lx += 40;
         }
-        float right_w = kind == Page ? 40 : kind == Toggle ? 80 : kind == Action ? 100 : 30 + m_r.measureText(value, 16) + 30;
+        float right_w = kind == Page ? 40 : kind == Toggle ? 80 : 30 + m_r.measureText(value, 16) + 30;
         float ty = desc.empty() ? r.y + r.h / 2 - 11 : r.y + (kind == Page ? 10 : 8);
         m_r.drawText(lx, ty, label, 17, col::text);
         if (!desc.empty()) {
@@ -6921,12 +6865,6 @@ void App::drawSettings()
         float rx = r.x + r.w - 18, mid = r.y + r.h / 2;
         if (kind == Page) {
             drawIcon("arrow/forward", {rx - 20, mid - 10, 20, 20}, focus ? col::text : col::faint);
-        } else if (kind == Action) {
-            const char *t = action;
-            float tw = m_r.measureText(t, 15);
-            Rect b{rx - tw - 28, mid - 16, tw + 28, 32};
-            m_r.fillRoundRect(b, 8, focus ? col::danger : col::bg_card);
-            m_r.drawText(b.x + 14, b.y + 7, t, 15, focus ? col::on_accent : col::danger);
         } else if (kind == Toggle) {
             Rect sw{rx - 44, mid - 12, 44, 24};
             m_r.fillRoundRect(sw, 12, on ? col::online : col::faint);
@@ -6948,9 +6886,9 @@ void App::drawSettings()
         hints = "Click a setting to change it";
     } else {
         SettingRow fr = items[m_settingsIndex].row;
-        bool picker = fr == SettingRow::Theme || fr == SettingRow::Date || fr == SettingRow::VideoCache ||
+        bool picker = fr == SettingRow::Theme || fr == SettingRow::Date ||
                       fr == SettingRow::SpeechModel || fr == SettingRow::DictSilence ||
-                      fr == SettingRow::DictLanguage || fr == SettingRow::Boost || fr == SettingRow::LogWindow ||
+                      fr == SettingRow::DictLanguage || fr == SettingRow::LogWindow ||
                       fr == SettingRow::UiScale || fr == SettingRow::TextScale || fr == SettingRow::AvatarScale;
         hints = std::string("(Up/Down) Choose   ") +
                 (fr == SettingRow::Info ? "" : picker ? "(A / Left/Right) Change   " : "(A) Select   ") +
@@ -7411,6 +7349,7 @@ void App::layoutEmbeds(MessageLayout &L, const Message &m, float y, float max_w)
         const uint32_t emote0 = (uint32_t)L.emotes.size();
         for (auto &r : T.runs) {
             r.x += dx, r.y += dy;
+            r.on_card = true;
             if (r.span >= 0)
                 r.span += span0;
             if (r.spoiler >= 0)
@@ -7470,7 +7409,12 @@ void App::layoutEmbeds(MessageLayout &L, const Message &m, float y, float max_w)
         for (auto &c : one)
             if (c == '\n')
                 c = ' ';
-        auto lines = m_r.wrapText(one, size, width);
+        // Emotes and emoji become gaps in the text, with pictures over them.
+        discord::EmoteText et = discord::extractEmotes(one, Renderer::kInlineFirst, Renderer::kInlineLast);
+        const uint32_t emote0 = (uint32_t)L.emotes.size();
+        for (const auto &e : et.emotes)
+            L.emotes.push_back(discord::emotePath(e, 64));
+        auto lines = m_r.wrapText(et.text, size, width);
         if ((int)lines.size() > max_lines) {
             lines.resize(max_lines);
             lines.back() = m_r.ellipsize(lines.back() + "\u2026", size, width);
@@ -7488,6 +7432,20 @@ void App::layoutEmbeds(MessageLayout &L, const Message &m, float y, float max_w)
             r.bold = bold;
             r.link = link;
             r.fg = link >= 0 ? col::link : fg;
+            r.on_card = true;
+            for (size_t i = 0; i < line.size() && !et.emotes.empty();) {
+                const size_t start = i;
+                const uint32_t cp = utf8Next(line, i);
+                if (cp < Renderer::kInlineFirst || cp >= Renderer::kInlineFirst + et.emotes.size())
+                    continue;
+                MessageLayout::EmoteAt at;
+                at.size = size * Renderer::kInlineSize;
+                at.x = x + m_r.measureText(std::string_view(line).substr(0, start), size) +
+                       (size * Renderer::kInlineAdvance - at.size) / 2;
+                at.y = r.y + (lh - at.size) / 2;
+                at.index = emote0 + (cp - Renderer::kInlineFirst);
+                L.emote_at.push_back(at);
+            }
             L.runs.push_back(std::move(r));
             h += lh;
         }
@@ -7560,7 +7518,7 @@ void App::layoutEmbeds(MessageLayout &L, const Message &m, float y, float max_w)
             b.x = left;
             b.y = top + cy;
             if (is_video) {
-                if (!e.video.empty() && m_settings.videos)
+                if (!e.video.empty())
                     b.video = e.video;
                 else
                     b.link = e.url;
@@ -7753,7 +7711,7 @@ void App::rebuildLayout(float width)
                 break;
             if (a.isImage()) {
                 addImage(discord::cdn::attachmentImageUrl(a), a.filename, a.width, a.height, a.spoiler, {});
-            } else if (a.isVideo() && m_settings.videos) {
+            } else if (a.isVideo()) {
                 // The media proxy gives a still of the video's first frame.
                 addImage(discord::cdn::attachmentImageUrl(a), a.filename, a.width, a.height, a.spoiler, {});
                 L.images.back().video = a.url;
@@ -7762,6 +7720,12 @@ void App::rebuildLayout(float width)
         }
         for (const auto &e : m.embed_images) {
             addImage(e.url, {}, e.width, e.height, false, e.animated_url);
+            if (e.is_video) {
+                if (!e.video.empty())
+                    L.images.back().video = e.video;
+                else
+                    L.images.back().link = e.link;
+            }
             // GIF embeds we can't animate: say where they come from, once, so
             // support for the provider can be added.
             if (e.gifv && e.animated_url.empty()) {
@@ -7774,7 +7738,7 @@ void App::rebuildLayout(float width)
         }
 
         for (const auto &a : m.attachments) {
-            if (a.isImage() || (a.isVideo() && m_settings.videos))
+            if (a.isImage() || (a.isVideo()))
                 continue;
             char size_buf[32];
             snprintf(size_buf, sizeof(size_buf), " (%.1f KB)", a.size / 1024.0);
@@ -8143,7 +8107,7 @@ void App::drawMessages(Rect area)
                 fg = st.fg;
             }
             if ((run.style & md::Code) && !(run.style & kCodeBlockRun)) {
-                m_r.fillRoundRect({rx - 3, ry + 1, run.w + 6, run.h - 2}, 4, col::bg_panel);
+                m_r.fillRoundRect({rx - 3, ry + 1, run.w + 6, run.h - 2}, 4, run.on_card ? col::bg_guilds : col::bg_panel);
                 fg = col::text;
             }
             bool link_under = false;
@@ -8639,6 +8603,7 @@ void App::openVideo(const ImageBlock &block)
 
 void App::closeVideo()
 {
+    m_videoScrub = -1;
     m_player.close();
     m_videoCache.release();
     if (m_videoStream) {
@@ -8653,8 +8618,8 @@ void App::updateBoost()
     using namespace perf;
     // Dictation transcribes while listening too (the live text).
     bool dict = m_dictation.active() && m_dictation.state() != speech::Dictation::State::Downloading;
-    unsigned speech = Cpu | Mem | (m_settings.dict_gpu ? Gpu : 0);
-    m_booster.want(Reason::Dictation, dict || m_speechTest.busy() ? speech : 0);
+    unsigned speech = Cpu | Mem | (dictationGpu() ? Gpu : 0);
+    m_booster.want(Reason::Dictation, dict ? speech : 0);
     m_booster.want(Reason::Upload, m_client.uploadsInFlight() > 0 ? Cpu : 0);
     m_booster.want(Reason::Video, m_videoOpen && !m_player.paused() ? Cpu | Mem : 0);
 }
@@ -8810,6 +8775,37 @@ void App::handleVideoInput(u64 down)
         m_player.seek(m_player.position() + step);
 }
 
+static bool onVideoBar(Rect bar, float x, float y)
+{
+    return Rect{bar.x - 8, bar.y - 16, bar.w + 16, bar.h + 32}.contains(x, y);
+}
+
+bool App::startVideoScrub(float x, float y)
+{
+    // Only with the controls showing: hidden, a tap brings them back.
+    if (!m_videoOpen || !m_player.isOpen() || m_player.duration() <= 0 || mediaUiAlpha(false) <= 0.05f ||
+        !onVideoBar(videoBarRect(), x, y))
+        return false;
+    moveVideoScrub(x);
+    return true;
+}
+
+void App::moveVideoScrub(float x)
+{
+    const Rect bar = videoBarRect();
+    m_videoScrub = std::clamp((x - bar.x) / bar.w, 0.0f, 1.0f);
+    mediaActivity();
+}
+
+void App::endVideoScrub()
+{
+    // Seeking restarts the decoder, so only once, where it was let go.
+    if (m_videoOpen && m_player.isOpen())
+        m_player.seek((int64_t)((double)m_videoScrub * m_player.duration()));
+    m_videoScrub = -1;
+    mediaActivity();
+}
+
 void App::videoTap(float x, float y)
 {
     // Like YouTube: a tap brings the controls back; with them showing, the
@@ -8833,13 +8829,14 @@ void App::videoTap(float x, float y)
         return;
     }
     Rect bar = videoBarRect();
-    Rect hit{bar.x - 8, bar.y - 16, bar.w + 16, bar.h + 32};
-    if (hit.contains(x, y)) {
+    if (onVideoBar(bar, x, y)) {
         float t = std::clamp((x - bar.x) / bar.w, 0.0f, 1.0f);
         m_player.seek((int64_t)(t * m_player.duration()));
         return;
     }
-    if (!videoPlayRect().contains(x, y)) {
+    // The small play/pause at the start of the bar works too.
+    const Rect small{20, bar.y + bar.h / 2 - 24, 52, 48};
+    if (!videoPlayRect().contains(x, y) && !small.contains(x, y)) {
         if (!m_player.paused() && !m_player.ended())
             hideMediaUi();
         return;
@@ -8856,7 +8853,7 @@ void App::drawVideo()
 {
     const float W = Renderer::width(), H = Renderer::height();
     // Finished: round again from the start.
-    if (m_player.isOpen() && m_player.ended() && m_videoError.empty()) {
+    if (m_player.isOpen() && m_player.ended() && m_videoError.empty() && m_videoScrub < 0) {
         m_player.seek(0);
         m_player.setPaused(false);
     }
@@ -8900,7 +8897,7 @@ void App::drawVideo()
     // The controls stay while paused, finished, loading or failed;
     // otherwise they fade a moment after the last tap or press.
     const bool stopped = !m_player.isOpen() || m_player.paused() || m_player.ended();
-    const float a = mediaUiAlpha(stopped || !status.empty());
+    const float a = mediaUiAlpha(stopped || !status.empty() || m_videoScrub >= 0);
     auto fade = [a](Color c) { return Color(c.r, c.g, c.b, (uint8_t)(c.a * a)); };
     if (!status.empty()) {
         status = m_r.ellipsize(status, 15, W - 160);
@@ -8940,6 +8937,8 @@ void App::drawVideo()
     // Bottom: play/pause, the seek bar and the time.
     Rect bar = videoBarRect();
     int64_t pos = m_player.isOpen() ? m_player.position() : 0, dur = m_player.duration();
+    if (m_videoScrub >= 0)
+        pos = (int64_t)((double)m_videoScrub * dur);
     float bx = 40, by = bar.y + bar.h / 2;
     if (!stopped) {
         m_r.fillRect({bx, by - 9, 6, 18}, fade(light));
@@ -9120,10 +9119,10 @@ void App::handleViewerInput(u64 down)
     // The right stick zooms (up for in); zoomed in, the left stick pans.
     const float W = Renderer::width(), H = Renderer::height();
     HidAnalogStickState rs = padGetStickPos(&m_pad, 1);
-    if (std::abs(rs.y) > 6000)
+    if (!(m_padIgnore & HidNpadButton_StickR) && std::abs(rs.y) > 6000)
         viewerZoomAt(m_viewZoom * std::exp(rs.y / 32767.0f * 2.2f * m_frameDt), W / 2, H / 2);
     const bool zoomed = m_viewZoom > 1.01f;
-    if (zoomed) {
+    if (zoomed && !(m_padIgnore & HidNpadButton_StickL)) {
         HidAnalogStickState ls = padGetStickPos(&m_pad, 0);
         float px = std::abs(ls.x) > 6000 ? ls.x / 32767.0f : 0, py = std::abs(ls.y) > 6000 ? ls.y / 32767.0f : 0;
         if (px || py)
@@ -9196,8 +9195,6 @@ void App::viewerZoomAt(float zoom, float x, float y)
 void App::mediaTouch(const HidTouchScreenState &state, bool down)
 {
     const float ui = Renderer::uiScale();
-    if (!m_settings.touch)
-        down = false;
     if (down) {
         m_mouseMode = false;
         const float x = state.touches[0].x / ui, y = state.touches[0].y / ui;
@@ -9207,7 +9204,7 @@ void App::mediaTouch(const HidTouchScreenState &state, bool down)
             const float x1 = state.touches[1].x / ui, y1 = state.touches[1].y / ui;
             const float dist = std::max(1.0f, std::hypot(x1 - x, y1 - y)), mx = (x + x1) / 2, my = (y + y1) / 2;
             if (!m_pinching) {
-                m_pinching = true;
+                m_pinching = m_pinched = true;
                 m_pinchDist0 = dist;
                 m_pinchZoom0 = m_viewZoom;
                 m_touching = true;
@@ -9229,9 +9226,14 @@ void App::mediaTouch(const HidTouchScreenState &state, bool down)
         }
         if (!m_touching) {
             m_touching = true;
-            m_touchDragged = false;
+            m_touchDragged = m_pinched = false;
             m_touchStartX = m_touchLastX = x;
             m_touchStartY = m_touchLastY = y;
+            startVideoScrub(x, y);
+            return;
+        }
+        if (m_videoScrub >= 0) {
+            moveVideoScrub(x);
             return;
         }
         if (!m_touchDragged && std::hypot(x - m_touchStartX, y - m_touchStartY) > 10)
@@ -9245,12 +9247,15 @@ void App::mediaTouch(const HidTouchScreenState &state, bool down)
     if (!m_touching)
         return;
     m_touching = false;
-    const bool pinched = m_pinching;
     m_pinching = false;
+    if (m_videoScrub >= 0) {
+        endVideoScrub();
+        return;
+    }
     if (m_touchDragged) {
         // Unzoomed, a sideways swipe goes to the next or previous photo.
         const float dx = m_touchLastX - m_touchStartX, dy = m_touchLastY - m_touchStartY;
-        if (m_viewerOpen && !pinched && m_viewZoom <= 1.01f && std::fabs(dx) > 80 && std::fabs(dx) > std::fabs(dy) * 1.5f)
+        if (m_viewerOpen && !m_pinched && m_viewZoom <= 1.01f && std::fabs(dx) > 80 && std::fabs(dx) > std::fabs(dy) * 1.5f)
             viewerStep(dx < 0 ? 1 : -1);
         return;
     }

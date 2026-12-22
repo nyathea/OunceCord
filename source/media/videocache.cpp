@@ -111,7 +111,7 @@ void VideoCache::evict()
         total += e.size;
     // Oldest first.
     std::sort(m_entries.begin(), m_entries.end(), [](const Entry &a, const Entry &b) { return a.used < b.used; });
-    for (size_t i = 0; i < m_entries.size() && total > m_limit;) {
+    for (size_t i = 0; i < m_entries.size() && total > kMaxBytes;) {
         if (m_entries[i].name == m_inUse) {
             i++;
             continue;
@@ -157,11 +157,6 @@ void VideoCache::store(const std::string &url, const std::string &data)
 {
     if (data.empty() || data.size() > kMaxFileBytes)
         return;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (data.size() > m_limit)
-            return;  // off, or more than the whole cache
-    }
     std::string name = nameFor(url);
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -197,49 +192,4 @@ void VideoCache::store(const std::string &url, const std::string &data)
     saveIndex();
     logf("videocache: saved %s, %llu MB in %llu ms", name.c_str(), (unsigned long long)(data.size() >> 20),
          (unsigned long long)(nowMs() - started));
-}
-
-size_t VideoCache::count() const
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    return m_entries.size();
-}
-
-void VideoCache::setLimit(uint64_t bytes)
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (bytes == m_limit)
-        return;
-    m_limit = bytes;
-    if (!m_ready)
-        return;
-    evict();
-    saveIndex();
-}
-
-uint64_t VideoCache::clear()
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    uint64_t freed = 0;
-    for (size_t i = 0; i < m_entries.size();) {
-        if (m_entries[i].name == m_inUse) {
-            i++;
-            continue;
-        }
-        remove(pathOf(m_entries[i].name).c_str());
-        freed += m_entries[i].size;
-        m_entries.erase(m_entries.begin() + (ptrdiff_t)i);
-    }
-    saveIndex();
-    logf("videocache: cleared, %llu MB freed", (unsigned long long)(freed >> 20));
-    return freed;
-}
-
-uint64_t VideoCache::totalBytes() const
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    uint64_t total = 0;
-    for (const auto &e : m_entries)
-        total += e.size;
-    return total;
 }

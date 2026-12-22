@@ -462,8 +462,8 @@ Message Message::fromJson(const json::Value &v)
         const std::string &type = e["type"].asString();
         // Anything with words is a card; image and GIF links are pictures.
         if (type != "image" && type != "gifv" &&
-            (e.has("title") || e.has("description") || e.has("author") || e.has("fields") || e.has("footer") ||
-             e.has("provider"))) {
+            (!e["title"].str().empty() || !e["description"].str().empty() || !e["author"]["name"].str().empty() ||
+             e["fields"].size() || !e["footer"]["text"].str().empty() || !e["provider"]["name"].str().empty())) {
             if (m.embeds.size() >= 5)
                 continue;
             auto media = [](const json::Value &j) {
@@ -506,7 +506,11 @@ Message Message::fromJson(const json::Value &v)
         }
         // Image and GIF links: the thumbnail is the picture (a still for gifv).
         // Other embeds: their large image, if any.
-        const json::Value &img = (type == "image" || type == "gifv") ? e["thumbnail"] : e["image"];
+        // A direct link to a video file: its poster, played when picked.
+        const bool video = type == "video";
+        const json::Value &img = video && !e["thumbnail"].isObject()               ? e["video"]
+                                 : type == "image" || type == "gifv" || video ? e["thumbnail"]
+                                                                              : e["image"];
         std::string url = img["proxy_url"].str();
         if (url.empty())
             url = img["url"].str();
@@ -517,7 +521,10 @@ Message Message::fromJson(const json::Value &v)
             ei.height = (int)img["height"].asInt();
             ei.gifv = type == "gifv";
             ei.link = e["url"].str();
-            ei.media_only = type == "gifv" || type == "image";
+            ei.media_only = type == "gifv" || type == "image" || video;
+            ei.is_video = video;
+            if (video)
+                ei.video = e["video"]["proxy_url"].str();
             ei.provider = e["provider"]["name"].str();
             if (ei.gifv) {
                 ei.video_url = e["video"]["url"].str();

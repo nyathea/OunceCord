@@ -230,6 +230,8 @@ struct EmbedImage {
     bool media_only = false;
     std::string provider;     // "Tenor", "KLIPY"... (for the log)
     std::string video_url;    // gifv: the MP4 (for the log)
+    std::string video;        // a direct video link: the file to play (this is its poster)
+    bool is_video = false;
 };
 
 // A link preview or bot embed, shown as a card: everything but the plain

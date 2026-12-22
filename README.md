@@ -8,6 +8,7 @@ WIP Discord Client for Switch 2 (KaiHEN)
 ## Current Features
 
 - Log in with your email or phone number and password, with two-factor authentication
+- Log in by scanning a QR code with the Discord app
 - Sending messages
 - Reactions under messages
 - Sending screenshots and video clips from the console's album
@@ -15,8 +16,8 @@ WIP Discord Client for Switch 2 (KaiHEN)
 - Voice support
 - Dictation: speak a message into the console's microphone (whisper.cpp, on the GPU)
 - Speed boost: faster CPU, GPU and memory clocks (through `clkrst`) only while dictating, sending a file or playing
-  a video, then the system's clocks again. Settings > Experimental sets it to Off, Light or Full. Clocks that the
-  ovrclock plugin holds for the running game are left to it.
+  a video, then the system's clocks again. Settings > Experimental turns it off. Clocks that the ovrclock
+  plugin holds for the running game are left to it.
 
 ## Building
 
@@ -41,7 +42,7 @@ The fonts and icons are built in from `data/assets.bin`. After changing the font
 
 ## Signing in
 
-Log in with your Discord email (or phone number) and password.
+Log in with your Discord email (or phone number) and password, or scan the QR code with the Discord mobile app.
 
 If your account has two-factor authentication, choose an
 authenticator app code, a text message code or a backup code next.

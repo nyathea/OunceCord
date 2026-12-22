@@ -168,7 +168,7 @@ bool Album::refresh()
     m_done = false;
     std::vector<Item> items;
     std::string error;
-    list(m_videos, items, error);
+    list(items, error);
     std::lock_guard<std::mutex> lock(m_mutex);
     m_items = std::move(items);
     m_error = std::move(error);
@@ -185,12 +185,11 @@ void Album::refreshAsync()
         m_thread.join();
     m_running = true;
     m_done = false;
-    const bool videos = m_videos;
-    m_thread = std::thread([this, videos] {
+    m_thread = std::thread([this] {
         std::vector<Item> items;
         std::string error;
         const uint64_t start = nowMs();
-        list(videos, items, error);
+        list(items, error);
         logf("album: listed in %llu ms", (unsigned long long)(nowMs() - start));
         std::lock_guard<std::mutex> lock(m_mutex);
         m_found = std::move(items);
@@ -214,7 +213,7 @@ bool Album::poll()
     return true;
 }
 
-void Album::list(bool videos, std::vector<Item> &out, std::string &error)
+void Album::list(std::vector<Item> &out, std::string &error)
 {
     std::vector<Item> caps, files;
     int skipped = 0;
@@ -252,11 +251,9 @@ void Album::list(bool videos, std::vector<Item> &out, std::string &error)
     // A clip and a screenshot can share a time, so the kind is in the key.
     std::map<std::pair<uint64_t, bool>, Item> merged;
     for (auto &it : caps)
-        if (videos || !it.video)
-            merged.emplace(std::make_pair(it.date.sortKey(), it.video), std::move(it));
+        merged.emplace(std::make_pair(it.date.sortKey(), it.video), std::move(it));
     for (auto &it : files)
-        if (videos || !it.video)
-            merged.emplace(std::make_pair(it.date.sortKey(), it.video), std::move(it));
+        merged.emplace(std::make_pair(it.date.sortKey(), it.video), std::move(it));
     out.clear();
     out.reserve(std::min(merged.size(), kMaxItems));
     size_t stats = 0;
@@ -275,7 +272,7 @@ void Album::list(bool videos, std::vector<Item> &out, std::string &error)
 
     error.clear();
     if (out.empty())
-        error = videos ? "No screenshots or videos found in the album." : "No screenshots found in the album.";
+        error = "No screenshots or videos found in the album.";
     size_t clips = std::count_if(out.begin(), out.end(), [](const Item &i) { return i.video; });
     logf("album: %zu items in all, %zu of them videos (%zu from the album service, %zu sizes looked up)", out.size(),
          clips, caps.size(), stats);
@@ -308,8 +305,6 @@ bool Album::refreshSaved()
             it.saved = true;
             it.name = n;
             it.video = imageutil::contentTypeForName(n).rfind("video/", 0) == 0;
-            if (it.video && !m_videos)
-                continue;
             it.path = std::string(config::kSavedDir) + "/" + n;
             struct stat st{};
             time_t mtime = 0;

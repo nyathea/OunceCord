@@ -2,6 +2,7 @@
 #include "media/thumbnail.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -63,10 +64,10 @@ bool toRgb(const AVFrame *f, int max_side, std::vector<uint8_t> &rgb, int &w, in
     case AV_PIX_FMT_YUV444P: case AV_PIX_FMT_YUVJ444P: break;
     default: return false;  // 10-bit and others: no thumbnail
     }
-    const int step = std::max(1, (std::max(f->width, f->height) + max_side - 1) / max_side);
-    w = f->width / step;
-    h = f->height / step;
-    if (w <= 0 || h <= 0)
+    const float k = std::min(1.0f, (float)max_side / std::max(f->width, f->height));
+    w = std::max(1, (int)(f->width * k + 0.5f));
+    h = std::max(1, (int)(f->height * k + 0.5f));
+    if (f->width <= 0 || f->height <= 0)
         return false;
     // BT.709 for HD, BT.601 for smaller.
     const bool hd = f->colorspace == AVCOL_SPC_BT709 || (f->colorspace == AVCOL_SPC_UNSPECIFIED && f->height >= 720);
@@ -74,14 +75,22 @@ bool toRgb(const AVFrame *f, int max_side, std::vector<uint8_t> &rgb, int &w, in
                 kb = hd ? 1.8556f : 1.772f;
     rgb.resize((size_t)w * h * 3);
     for (int y = 0; y < h; y++) {
-        const int py = y * step;
-        const uint8_t *yl = f->data[0] + (size_t)py * f->linesize[0];
+        // Brightness is blended between pixels, so odd sizes don't look
+        // jagged; colour is coarser anyway.
+        const float fy = std::clamp((y + 0.5f) * f->height / h - 0.5f, 0.0f, (float)(f->height - 1));
+        const int py = (int)fy, py1 = std::min(py + 1, f->height - 1);
+        const float ty = fy - py;
+        const uint8_t *yl = f->data[0] + (ptrdiff_t)py * f->linesize[0];
+        const uint8_t *yl1 = f->data[0] + (ptrdiff_t)py1 * f->linesize[0];
         const uint8_t *ul = f->data[1] + (size_t)(py / sy) * f->linesize[1];
         const uint8_t *vl = nv12 ? nullptr : f->data[2] + (size_t)(py / sy) * f->linesize[2];
         uint8_t *out = &rgb[(size_t)y * w * 3];
         for (int x = 0; x < w; x++) {
-            const int px = x * step;
-            float Y = yl[px], U, V;
+            const float fx = std::clamp((x + 0.5f) * f->width / w - 0.5f, 0.0f, (float)(f->width - 1));
+            const int px = (int)fx, px1 = std::min(px + 1, f->width - 1);
+            const float tx = fx - px;
+            float Y = (yl[px] * (1 - tx) + yl[px1] * tx) * (1 - ty) + (yl1[px] * (1 - tx) + yl1[px1] * tx) * ty;
+            float U, V;
             if (nv12) {
                 U = ul[(px / 2) * 2];
                 V = ul[(px / 2) * 2 + 1];
@@ -196,8 +205,10 @@ bool videoFrames(std::string_view data, int max_side, size_t max_bytes, int min_
     AVFrame *frame = av_frame_alloc();
     std::vector<uint8_t> rgb;
     size_t bytes = 0;
-    double last_kept = -1, end_time = 0;
-    bool full = false;
+    std::vector<double> times;  // when each kept frame shows
+    double gap = min_delay_ms / 1000.0, end_time = 0;
+    constexpr double kMaxSeconds = 60;
+    bool stop = false;
     do {
         if (!io || !fmt || !pkt || !frame)
             break;
@@ -211,22 +222,49 @@ bool videoFrames(std::string_view data, int max_side, size_t max_bytes, int min_
         const int stream = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
         if (stream < 0 || !codec)
             break;
-        const AVRational tb = fmt->streams[stream]->time_base;
+        const AVStream *st = fmt->streams[stream];
+        const AVRational tb = st->time_base;
+        // The whole loop has to fit in max_bytes: a long one is decoded
+        // smaller, down to a point.
+        // (The container's own duration isn't filled in without probing.)
+        const double length = st->duration > 0   ? st->duration * av_q2d(tb)
+                              : fmt->duration > 0 ? (double)fmt->duration / AV_TIME_BASE
+                                                  : 0;
+        const double secs = std::min(kMaxSeconds, length);
+        const double fps = st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0 ? av_q2d(st->avg_frame_rate) : 30;
+        const int src_w = st->codecpar->width, src_h = st->codecpar->height;
+        if (secs > 0 && src_w > 0 && src_h > 0) {
+            const double count = secs * std::min(fps, 1000.0 / min_delay_ms) + 2;
+            const double k = std::min(1.0, (double)max_side / std::max(src_w, src_h));
+            const double need = count * (src_w * k) * (src_h * k) * 4;
+            if (need > max_bytes) {
+                constexpr int kMinSide = 200;
+                const double side = std::max(src_w, src_h) * k;
+                max_side = std::max(std::min((int)side, kMinSide), (int)(side * std::sqrt(max_bytes / need)) - 1);
+                // Longer still: fewer frames, evenly spread.
+                const double left = need * (max_side / side) * (max_side / side);
+                if (left > max_bytes)
+                    gap = std::max(gap, secs / (max_bytes / (left / count) - 2));
+            }
+        }
         dec = avcodec_alloc_context3(codec);
         if (!dec || avcodec_parameters_to_context(dec, fmt->streams[stream]->codecpar) < 0)
             break;
         dec->thread_count = 2;
         if (avcodec_open2(dec, codec, nullptr) < 0)
             break;
-        // Keeps a frame if it's far enough past the last one kept; the last
-        // kept frame's delay becomes the gap to it.
+        // Keeps a frame if it's far enough past the last one kept.
         auto take = [&]() {
             double t = frame->best_effort_timestamp == AV_NOPTS_VALUE
-                           ? (last_kept < 0 ? 0 : last_kept + min_delay_ms / 1000.0)
+                           ? (times.empty() ? 0 : times.back() + gap)
                            : frame->best_effort_timestamp * av_q2d(tb);
             double dur = frame->duration > 0 ? frame->duration * av_q2d(tb) : 0.04;
+            if (!times.empty() && t - times.front() > kMaxSeconds) {
+                stop = true;
+                return;
+            }
             end_time = std::max(end_time, t + dur);
-            if (last_kept >= 0 && (t - last_kept) * 1000 < min_delay_ms)
+            if (!times.empty() && t - times.back() < gap)
                 return;
             int fw = 0, fh = 0;
             if (!toRgb(frame, max_side, rgb, fw, fh))
@@ -239,11 +277,25 @@ bool videoFrames(std::string_view data, int max_side, size_t max_bytes, int min_
             }
             const size_t size = (size_t)w * h * 4;
             if (bytes + size > max_bytes) {
-                full = true;
-                return;
+                // Still too much: every other frame goes, rather than the
+                // end of the loop.
+                if (frames.size() < 4) {
+                    stop = true;
+                    return;
+                }
+                gap = 1.8 * (times.back() - times.front()) / (times.size() - 1);
+                size_t kept = 0;
+                for (size_t i = 0; i < frames.size(); i += 2, kept++)
+                    if (i != kept) {
+                        frames[kept] = std::move(frames[i]);
+                        times[kept] = times[i];
+                    }
+                frames.resize(kept);
+                times.resize(kept);
+                bytes = kept * size;
+                if (t - times.back() < gap)
+                    return;
             }
-            if (!frames.empty())
-                frames.back().delay_ms = std::max(10, (int)((t - last_kept) * 1000 + 0.5));
             gif::Frame f;
             f.rgba.resize(size);
             for (size_t i = 0, n = (size_t)w * h; i < n; i++) {
@@ -252,23 +304,24 @@ bool videoFrames(std::string_view data, int max_side, size_t max_bytes, int min_
                 f.rgba[i * 4 + 2] = rgb[i * 3 + 2];
                 f.rgba[i * 4 + 3] = 255;
             }
-            f.delay_ms = min_delay_ms;
             frames.push_back(std::move(f));
+            times.push_back(t);
             bytes += size;
-            last_kept = t;
         };
-        while (!full && av_read_frame(fmt, pkt) >= 0) {
+        while (!stop && av_read_frame(fmt, pkt) >= 0) {
             if (pkt->stream_index == stream && avcodec_send_packet(dec, pkt) >= 0)
-                while (!full && avcodec_receive_frame(dec, frame) >= 0)
+                while (!stop && avcodec_receive_frame(dec, frame) >= 0)
                     take();
             av_packet_unref(pkt);
         }
-        if (!full && avcodec_send_packet(dec, nullptr) >= 0)  // what it held back
-            while (!full && avcodec_receive_frame(dec, frame) >= 0)
+        if (!stop && avcodec_send_packet(dec, nullptr) >= 0)  // what it held back
+            while (!stop && avcodec_receive_frame(dec, frame) >= 0)
                 take();
-        // The last frame lasts until the video ends.
-        if (!frames.empty() && !full && end_time > last_kept)
-            frames.back().delay_ms = std::max(10, (int)((end_time - last_kept) * 1000 + 0.5));
+        // Each frame lasts until the next, the last until the video ends.
+        for (size_t i = 0; i < frames.size(); i++) {
+            const double next = i + 1 < times.size() ? times[i + 1] : end_time;
+            frames[i].delay_ms = std::max(10, (int)((next - times[i]) * 1000 + 0.5));
+        }
     } while (false);
     av_frame_free(&frame);
     av_packet_free(&pkt);

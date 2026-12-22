@@ -11,7 +11,6 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
-#include <string>
 #include <thread>
 
 #include <switch.h>
@@ -23,29 +22,15 @@ enum Need : unsigned { Cpu = 1, Gpu = 2, Mem = 4 };
 // What asks for a boost; each sets its own needs.
 enum class Reason { Dictation, Upload, Video, Count };
 
-enum class Level { Off, Light, Full };
-const char *levelName(Level l);
-
-struct BoostStatus {
-    bool available = false;   // clkrst works here
-    std::string error;        // why it doesn't, when it doesn't
-    bool ovrclock = false;    // the ovrclock plugin answered
-    uint32_t current_mhz[3] = {};  // CPU, GPU, memory
-    unsigned boosted = 0;     // Need bits held above the system's rate
-    unsigned ovrclock_held = 0;  // Need bits the ovrclock plugin holds
-    unsigned wanted = 0;      // Need bits something asks for now
-};
-
 class Booster {
 public:
     ~Booster();
-    void start(Level level);
+    void start(bool on);
     // Puts back every clock it holds and waits for that.
     void stop();
-    void setLevel(Level level);
+    void setEnabled(bool on);
     // Needs for one reason (0: none). Cheap; call whenever.
     void want(Reason reason, unsigned needs);
-    BoostStatus status();
 
 private:
     struct Clock {
@@ -66,16 +51,15 @@ private:
     void tick(bool stopping);
     void update(int m, uint32_t want, bool ovr_holds);
     void release(int m);
-    uint32_t target(int m, Level level) const;
+    uint32_t target(int m) const;
     void pollOvrclock();
 
     std::thread m_thread;
     std::mutex m_mutex;
     std::condition_variable m_cv;
     bool m_running = false, m_stop = false;
-    Level m_level = Level::Off;
+    bool m_on = false;
     unsigned m_needs[(int)Reason::Count] = {};
-    BoostStatus m_status;  // under m_mutex
 
     // Worker only.
     Clock m_clocks[3];

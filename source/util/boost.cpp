@@ -15,15 +15,12 @@ constexpr const char *kNames[kClocks] = {"cpu", "gpu", "mem"};
 constexpr PcvModuleId kModules[kClocks] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
 
 constexpr uint64_t kHoldMs = 500;      // re-check held clocks this often
-constexpr uint64_t kIdleMs = 2000;     // and the others (for the status)
 constexpr uint64_t kLingerMs = 3000;   // keep a boost this long after the need ends
 constexpr uint64_t kOvrRetryMs = 60000;
 
-// Light: about the docked clocks. Full: the top of what clkrst allows for the
-// CPU and GPU, but memory stays at 3200 MHz: ovrclock found rates near the
-// top of its range can crash games, and nothing here needs more.
-constexpr uint32_t kLight[kClocks] = {1408000000u, 1007250000u, 3200000000u};
-constexpr uint32_t kFullMem = 3200000000u;
+// About the docked clocks. Memory stays at 3200 MHz: ovrclock found rates
+// near the top of its range can crash games, and nothing here needs more.
+constexpr uint32_t kBoosted[kClocks] = {1408000000u, 1007250000u, 3200000000u};
 
 // The parts of the ovrclock plugin's IPC protocol used here (its
 // common/ovrclock_ipc.h, protocol version 4, MIT): GetStatus, to leave alone
@@ -47,22 +44,12 @@ static_assert(sizeof(OvrStatus) <= 64, "fits a plugin reply");
 
 }  // namespace
 
-const char *levelName(Level l)
-{
-    switch (l) {
-    case Level::Off: return "Off";
-    case Level::Light: return "Light";
-    case Level::Full: return "Full";
-    }
-    return "Off";
-}
-
 Booster::~Booster() { stop(); }
 
-void Booster::start(Level level)
+void Booster::start(bool on)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_level = level;
+    m_on = on;
     if (m_running)
         return;
     m_running = true;
@@ -84,13 +71,13 @@ void Booster::stop()
     m_running = false;
 }
 
-void Booster::setLevel(Level level)
+void Booster::setEnabled(bool on)
 {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_level == level)
+        if (m_on == on)
             return;
-        m_level = level;
+        m_on = on;
     }
     m_cv.notify_all();
 }
@@ -107,17 +94,10 @@ void Booster::want(Reason reason, unsigned needs)
     m_cv.notify_all();
 }
 
-BoostStatus Booster::status()
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    return m_status;
-}
-
-uint32_t Booster::target(int m, Level level) const
+uint32_t Booster::target(int m) const
 {
     const Clock &c = m_clocks[m];
-    uint32_t hz = level == Level::Full ? (m == 2 ? kFullMem : c.max_hz) : kLight[m];
-    return std::clamp(hz, c.min_hz, c.max_hz);
+    return std::clamp(kBoosted[m], c.min_hz, c.max_hz);
 }
 
 bool Booster::openClocks()
@@ -125,10 +105,6 @@ bool Booster::openClocks()
     Result rc = clkrstInitialize();
     if (R_FAILED(rc)) {
         logf("boost: clkrst isn't available (0x%08X): clocks stay with the system", rc);
-        std::lock_guard<std::mutex> lock(m_mutex);
-        char buf[64];
-        snprintf(buf, sizeof(buf), "Clock service unavailable (0x%08X)", rc);
-        m_status.error = buf;
         return false;
     }
     m_clkrst = true;
@@ -162,10 +138,6 @@ bool Booster::openClocks()
         opened++;
         logf("boost: %s: %u-%u Hz, now %u Hz", kNames[m], c.min_hz, c.max_hz, c.system_hz);
     }
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_status.available = opened > 0;
-    if (!opened)
-        m_status.error = "Couldn't open the clocks";
     return opened > 0;
 }
 
@@ -270,15 +242,15 @@ void Booster::update(int m, uint32_t want, bool ovr_holds)
 
 void Booster::tick(bool stopping)
 {
-    Level level;
+    bool on;
     unsigned needs = 0;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        level = m_level;
+        on = m_on;
         for (unsigned n : m_needs)
             needs |= n;
     }
-    if (stopping || level == Level::Off)
+    if (stopping || !on)
         needs = 0;
 
     bool holding = false;
@@ -288,11 +260,6 @@ void Booster::tick(bool stopping)
         pollOvrclock();
 
     uint64_t now = nowMs();
-    BoostStatus st;
-    st.available = true;
-    st.ovrclock = m_ovrOpen;
-    st.ovrclock_held = m_ovrHeld;
-    st.wanted = needs;
     for (int m = 0; m < kClocks; m++) {
         Clock &c = m_clocks[m];
         if (!c.open)
@@ -300,16 +267,9 @@ void Booster::tick(bool stopping)
         unsigned bit = 1u << m;
         if (needs & bit)
             c.release_at = now + kLingerMs;
-        bool keep = (needs & bit) || (!stopping && level != Level::Off && c.holding && now < c.release_at);
-        update(m, keep ? target(m, level) : 0, m_ovrHeld & bit);
-        if (c.holding)
-            st.boosted |= bit;
-        u32 hz = 0;
-        clkrstGetClockRate(&c.session, &hz);
-        st.current_mhz[m] = hz / 1000000;
+        bool keep = (needs & bit) || (!stopping && on && c.holding && now < c.release_at);
+        update(m, keep ? target(m) : 0, m_ovrHeld & bit);
     }
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_status = st;
 }
 
 void Booster::run()
@@ -319,19 +279,27 @@ void Booster::run()
         return;  // stop() still joins
     }
     std::unique_lock<std::mutex> lock(m_mutex);
-    while (!m_stop) {
-        lock.unlock();
-        tick(false);
-        bool busy = false;
-        for (auto &c : m_clocks)
-            busy |= c.holding;
-        lock.lock();
+    auto wanted = [this] {
         unsigned needs = 0;
         for (unsigned n : m_needs)
             needs |= n;
-        busy |= needs && m_level != Level::Off;
-        // Woken early by want(), setLevel() and stop().
-        m_cv.wait_for(lock, std::chrono::milliseconds(busy ? kHoldMs : kIdleMs));
+        return needs && m_on;
+    };
+    while (!m_stop) {
+        lock.unlock();
+        tick(false);
+        bool holding = false;
+        for (auto &c : m_clocks)
+            holding |= c.holding;
+        lock.lock();
+        if (m_stop)
+            break;
+        // Holding clocks: check on them now and then. Otherwise sleep until
+        // want(), setEnabled() or stop().
+        if (holding || wanted())
+            m_cv.wait_for(lock, std::chrono::milliseconds(kHoldMs));
+        else
+            m_cv.wait(lock, [&] { return m_stop || wanted(); });
     }
     lock.unlock();
     tick(true);

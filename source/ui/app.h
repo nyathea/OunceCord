@@ -22,7 +22,6 @@
 #include "media/videocache.h"
 #include "speech/dictation.h"
 #include "util/boost.h"
-#include "speech/selftest.h"
 #include "speech/textrules.h"
 #include "media/player.h"
 #include "settings.h"
@@ -125,6 +124,7 @@ private:
             int spoiler = -1;
             int link = -1;       // index into links
             bool bold = false;   // headings
+            bool on_card = false;  // in an embed card
             // A link to a channel or message in Discord, shown as a tag:
             // the channel's icon, its name, and a speech bubble for a message.
             const char *tag_icon = nullptr;
@@ -558,6 +558,7 @@ private:
     } m_lastDict;
     // Words to expect, for the model: the channel's people, emotes and
     // latest messages.
+    bool dictationGpu() const;  // unless it crashed there in this build
     std::string dictationPrompt(Snowflake channel);
     // ":skull:" for an emoji or one of the channel's emotes by name.
     std::string dictationEmoji(Snowflake channel, const std::string &name);
@@ -608,7 +609,6 @@ private:
     bool m_videoOpen = false;
     ImageBlock m_videoBlock;
     VideoCache m_videoCache;  // before the streams: they save into it
-    speech::SelfTest m_speechTest;
     std::shared_ptr<StreamSource> m_videoStream;
     // Closed streams whose download thread hasn't ended yet: dropped once it
     // has, so closing never waits on the network.
@@ -657,6 +657,7 @@ private:
     // centre from the screen's.
     float m_viewZoom = 1, m_viewPanX = 0, m_viewPanY = 0;
     bool m_pinching = false;
+    bool m_pinched = false;  // this touch has been a pinch: not a swipe
     float m_pinchDist0 = 1, m_pinchZoom0 = 1, m_pinchX = 0, m_pinchY = 0;
     float m_touchLastX = 0, m_mouseLastX = 0;
     uint64_t m_lastTapAt = 0;
@@ -668,6 +669,16 @@ private:
     void resetViewerZoom();
     // Touch while the photo or video viewer is open: never reaches what's under it.
     void mediaTouch(const HidTouchScreenState &state, bool down);
+    // A finger or button held while a viewer opens or closes belongs to
+    // neither side: it's ignored until let go.
+    bool m_touchMedia = false, m_mouseMedia = false, m_touchSwallow = false;
+    void dropPointer();
+    u64 m_padIgnore = 0;  // pad input that belongs to the mouse Joy-Con this frame
+    // Dragging along the video's seek bar: where to (0..1), or -1.
+    float m_videoScrub = -1;
+    bool startVideoScrub(float x, float y);
+    void moveVideoScrub(float x);
+    void endVideoScrub();
 
     // Input repeat and touch.
     uint64_t m_repeatAt = 0;
@@ -712,13 +723,13 @@ private:
     bool m_settingsOpen = false;
     int m_settingsIndex = 0;
     // The main page lists the sections (each its own page) and Log out.
-    enum class SettingPage { Main, Appearance, Time, Input, Dictation, Experimental, About };
+    enum class SettingPage { Main, Appearance, Time, Mouse, Dictation, Experimental, About };
     enum class SettingRow {
-        PageAppearance, PageTime, PageInput, PageDictation, PageExperimental, PageAbout, LogOut,
-        DictSilence, DictCasual, DictFillers, DictContext, DictGpu, DictLanguage,
-        Theme, UiScale, TextScale, AvatarScale, Clock, Date, Mouse, MouseHand, Touch, QrLogin, Videos, VideoCache, VideoCacheClear, Boost,
+        PageAppearance, PageTime, PageMouse, PageDictation, PageExperimental, PageAbout, LogOut,
+        DictSilence, DictCasual, DictLanguage,
+        Theme, UiScale, TextScale, AvatarScale, Clock, Date, Mouse, MouseHand, Boost,
         LogWindow,  // develop builds: the log on screen
-        SpeechModel, SpeechTest,  // develop builds: the dictation test
+        SpeechModel,
         Info,  // a line of the About page
     };
     struct SettingItem {
@@ -826,6 +837,7 @@ private:
     // Updates mouse mode. Returns pad buttons to ignore this frame (the mouse
     // Joy-Con's shoulders and stick, which act as its buttons and wheel).
     u64 handlePointer();
+    void updateClient();  // and keeps the server bar's selection on what it was
     // Shared by touch and mouse.
     void tapAt(float x, float y);
     void dragScroll(float start_x, float dy, bool rubber = true);

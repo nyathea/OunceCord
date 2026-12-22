@@ -52,7 +52,6 @@ public:
     bool poll();
     bool refreshing() const { return m_running; }
     bool listed() const { return m_listed; }  // a listing has finished at least once
-    void setVideos(bool on) { m_videos = on; }
     const std::vector<Item> &items() const { return m_items; }
     // How many of items() are in the console's memory and on the microSD card.
     void counts(int &system, int &sd) const;
@@ -77,13 +76,12 @@ private:
     std::vector<Item> m_found;   // its result, for poll()
     std::string m_foundError;
     bool m_listed = false;
-    void list(bool videos, std::vector<Item> &items, std::string &error);
+    void list(std::vector<Item> &items, std::string &error);
     std::string m_savedError;
     void index();  // rebuilds m_byKey; call with m_mutex held
     std::map<std::string, Item> m_byKey;
     std::string m_error;
     bool m_capsTried = false, m_capsOk = false;
-    bool m_videos = false;
     bool m_mountTried = false;
     std::vector<std::string> m_mounts;  // mounted image directories ("albumnand:")
 
